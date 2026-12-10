@@ -3,6 +3,8 @@ ARIXA Forensic Timeline: DFIR tool that rebuilds incident timelines from Linux a
 
 video link : https://youtu.be/ZrGx7xmoWVo
 
+tool video link : https://youtu.be/eMiKfHFbNJU
+
 
 # ARIXA Forensic Timeline
 
