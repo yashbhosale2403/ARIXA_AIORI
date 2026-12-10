@@ -102,15 +102,16 @@ def custody_entries() -> list[dict]:
     return rows
 
 
-def verify_custody() -> dict:
+def verify_custody(lines: list = None) -> dict:
     """
     Re-compute the hash chain of the custody log.
     status: OK (every seal matches), BROKEN (a line was edited, deleted, inserted or re-ordered;
     'line' says where the chain first fails) or EMPTY. Lines written before sealing existed
     ('legacy') are covered by the first seal that follows them. 'head' is the latest seal: write it
     down (every report prints it) and a later cut-off of the newest lines becomes visible too.
+    `lines` checks another copy of the log (e.g. the one inside a case ZIP) instead of the live one.
     """
-    lines = read_custody_log()
+    lines = read_custody_log() if lines is None else lines
     if not lines:
         return {"status": "EMPTY", "entries": 0, "sealed": 0, "legacy": 0, "line": None, "reason": "",
                 "head": None}
@@ -121,7 +122,8 @@ def verify_custody() -> dict:
         if seal is None:
             if sealed:
                 return {"status": "BROKEN", "entries": len(lines), "sealed": sealed, "legacy": legacy,
-                        "line": i + 1, "reason": "unsealed line after sealing started (inserted or edited)"}
+                        "line": i + 1, "reason": "unsealed line after sealing started (inserted or edited)",
+                        "head": None}
             legacy += 1
             continue
         if legacy and not sealed:                   # first seal: it also covers the older lines
@@ -129,7 +131,7 @@ def verify_custody() -> dict:
         if sha256_text(prev + body) != seal:
             return {"status": "BROKEN", "entries": len(lines), "sealed": sealed, "legacy": legacy,
                     "line": i + 1, "reason": "seal does not match: this line or one before it was changed, "
-                                             "removed or re-ordered"}
+                                             "removed or re-ordered", "head": None}
         prev = seal
         sealed += 1
     return {"status": "OK", "entries": len(lines), "sealed": sealed, "legacy": legacy, "line": None,

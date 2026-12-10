@@ -1,5 +1,8 @@
 # Secrets - never commit your real API key
 .env
+# Private key that signs case exports
+keys/
+*.pem
 
 # Generated data
 *.db

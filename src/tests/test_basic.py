@@ -26,6 +26,7 @@ def temp_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "AI_SUMMARY_PATH", tmp_path / "output" / "ai_summary.json")
     for name, file in (("DB_PATH", "timeline.db"), ("GAPS_PATH", "gaps.jsonl"),
                        ("TIMING_PATH", "timing.json"), ("REPORT_MD_PATH", "report.md"),
+                       ("SOURCE_SETTINGS_PATH", "source_settings.json"),
                        ("REPORT_PDF_PATH", "report.pdf")):
         monkeypatch.setattr(config, name, tmp_path / "output" / file)
     monkeypatch.setattr(config, "UPLOADS_DIR", tmp_path / "uploads")

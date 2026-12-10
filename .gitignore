@@ -1,6 +1,9 @@
 # Secrets - never commit real API keys
 .env
 *.env
+# Private key that signs case exports
+keys/
+*.pem
 
 # Generated forensic outputs and evidence
 *.db

@@ -11,13 +11,17 @@ Rules:
   R4  scan followed by a 200 to an unusual path            -> HIGH     T1190   scan then exploit
   R5  request with a web shell, Log4Shell, SQLi, path traversal, command injection or XSS
       pattern (URL-decoded up to 3 times)                  -> WARN..CRITICAL  T1190 / T1505.003
-  R6  login to ANOTHER host shortly after web-shell activity -> HIGH   T1021   possible lateral movement
+  R6  login to ANOTHER host shortly after web-shell activity, from the attacker's address or from
+      an address that account never used there before       -> HIGH   T1021   possible lateral movement
   R7  sudo shortly after a suspicious login                -> HIGH     T1548   privilege escalation
-  R8  sudo command that is risky on its own (read /etc/shadow, add a user, change cron,
-      add an SSH key, set SUID, dump a database)          -> WARN/HIGH, technique per command
+  R8  sudo command (or Windows process) that is risky on its own (read /etc/shadow, add a user,
+      change cron, add an SSH key, set SUID, dump a database; on Windows: net user /add, dump the
+      SAM hive, delete shadow copies, encoded PowerShell...), a new Windows account (4720) or a
+      cleared Security log (1102)                         -> WARN..CRITICAL, technique per command
   R9  one account guessed from 5+ IPs (10+ failures in 10 min), each IP below the R1
       threshold                                            -> HIGH     T1110   distributed brute force
 """
+import bisect
 import re
 from collections import defaultdict
 
@@ -28,14 +32,29 @@ from src import database, normalize, parsers
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+# Events the rules look at. Everything else (normal page views, session open/close, cron...)
+# is skipped while loading, so a timeline of millions of lines does not have to fit in memory.
+RULE_KINDS = {"auth_fail", "auth_success", "sudo", "process", "account_created", "log_cleared"}
+
+
+def _relevant(e: dict) -> bool:
+    if e.get("kind") in RULE_KINDS:
+        return True
+    return e.get("kind") == "http" and (e.get("status") == 404 or bool(e.get("attack")))
+
+
 def _load(conn) -> list[dict]:
-    """All events, sorted by UTC time, with extra details re-read from the raw line."""
-    events = database.all_events(conn)
+    """The events the rules need, sorted by UTC time, with details re-read from the raw line."""
     hosts = parsers.analyst_hosts(database.get_source_notes(conn))
-    for e in events:
+    events = []
+    for e in database.iter_events(conn):
         e.update(parsers.details_from_raw(e["log_format"], e["raw_log"]))
+        if not _relevant(e):
+            continue
+        del e["raw_log"]                       # read above; the rules never need it again (saves memory)
         e["host"] = parsers.host_for(e["source_file"], e, hosts)    # None if a web log's host is unknown
         e["dt"] = normalize.from_iso(e["timestamp_utc"])
+        events.append(e)
     return events
 
 
@@ -77,12 +96,24 @@ def _by_ip(events: list, kind: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# SSH rules
+# Login rules (SSH, and Windows logons)
 # ---------------------------------------------------------------------------
+def _logins(events) -> str:
+    """'SSH logins', 'Windows logons' or just 'logins', depending on where the events came from."""
+    windows = {e["log_format"] == parsers.WINEVT for e in events}
+    return "logins" if len(windows) > 1 else ("Windows logons" if True in windows else "SSH logins")
+
+
 def rule_brute_force(events):
     """R1 + R2: many failed logins from one IP, and whether a success followed."""
     found, suspicious_logins = [], []
     fails_by_ip = _by_ip(events, "auth_fail")
+    # Every login attempt per IP, in time order, so R2 can jump straight to "what came next".
+    attempts_by_ip = defaultdict(list)
+    for e in events:
+        if e.get("kind") in ("auth_fail", "auth_success") and e.get("source_ip"):
+            attempts_by_ip[e["source_ip"]].append(e)
+    times_by_ip = {ip: [e["dt"] for e in tries] for ip, tries in attempts_by_ip.items()}
     for ip, fails in fails_by_ip.items():
         for streak in _streaks(fails, config.BRUTE_FORCE_WINDOW_SECONDS):
             if len(streak) < config.BRUTE_FORCE_MIN_FAILS:
@@ -94,14 +125,14 @@ def rule_brute_force(events):
             found.append(_detection(
                 "R1-brute-force", "HIGH", "T1110",
                 "Possible brute force",
-                f"{len(streak)} failed SSH logins from {ip} against users {', '.join(users)}.",
+                f"{len(streak)} failed {_logins(streak)} from {ip} against users {', '.join(users)}.",
                 streak, ip=ip))
 
             # R2: the next auth event from this IP is a SUCCESS, soon after the last failure.
             last_fail = streak[-1]
-            later = [e for e in events
-                     if e.get("source_ip") == ip and e["dt"] >= last_fail["dt"]
-                     and e.get("kind") in ("auth_fail", "auth_success") and e is not last_fail]
+            tries = attempts_by_ip[ip]
+            start = bisect.bisect_left(times_by_ip[ip], last_fail["dt"])
+            later = [e for e in tries[start:start + 2] if e is not last_fail]   # only later[0] matters
             if later and later[0]["kind"] == "auth_success" and \
                     (later[0]["dt"] - last_fail["dt"]).total_seconds() <= config.SUCCESS_AFTER_FAILS_SECONDS:
                 win = later[0]
@@ -124,7 +155,7 @@ def rule_privilege_escalation(events, suspicious_logins):
                  and e.get("host") == login.get("host")
                  and 0 <= (e["dt"] - login["dt"]).total_seconds() <= config.PRIV_ESC_WINDOW_SECONDS]
         if sudos:
-            cmds = "; ".join(e["event_summary"].split(": ", 1)[-1] for e in sudos)
+            cmds = "; ".join(_command(e) for e in sudos)
             found.append(_detection(
                 "R7-privilege-escalation", "HIGH", "T1548",
                 "Privilege use after suspicious login",
@@ -135,6 +166,7 @@ def rule_privilege_escalation(events, suspicious_logins):
 
 
 # R8: commands that are suspicious whoever runs them. (pattern, MITRE id, title, severity)
+# The first block is Linux (sudo), the second Windows (4688 process starts).
 SENSITIVE_COMMANDS = [
     (re.compile(r"/etc/shadow"), "T1003.008", "Password hashes read (/etc/shadow)", "HIGH"),
     (re.compile(r"\b(useradd|adduser)\b"), "T1136.001", "Local account created", "HIGH"),
@@ -142,22 +174,51 @@ SENSITIVE_COMMANDS = [
     (re.compile(r"\bcrontab\b|/etc/cron"), "T1053.003", "Scheduled task (cron) changed", "WARN"),
     (re.compile(r"chmod\s+(u\+s|\+s|[46]7[0-7]{2})"), "T1548.001", "SUID bit set", "HIGH"),
     (re.compile(r"\b(pg_dump|mysqldump|mongodump)\b"), "T1005", "Database dumped", "HIGH"),
+
+    (re.compile(r"\bnet1?(?:\.exe)?\s+user\b.*\s/add\b", re.I), "T1136.001", "Local account created", "HIGH"),
+    (re.compile(r"\bnet1?(?:\.exe)?\s+(?:local)?group\b.*\badmin.*\s/add\b", re.I),
+     "T1098", "Account added to an admin group", "HIGH"),
+    (re.compile(r"\breg(?:\.exe)?\s+save\s+\\?\S*hklm\\(?:sam|security|system)\b", re.I),
+     "T1003.002", "Registry password hives saved (SAM)", "HIGH"),
+    (re.compile(r"mimikatz|sekurlsa::|lsadump::|procdump\S*\s.*lsass", re.I),
+     "T1003.001", "Credential dumping (LSASS)", "CRITICAL"),
+    (re.compile(r"vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog"
+                r"|bcdedit.*recoveryenabled\s+no", re.I),
+     "T1490", "Backups / shadow copies deleted", "CRITICAL"),
+    (re.compile(r"\bschtasks(?:\.exe)?\s+/create\b", re.I), "T1053.005", "Scheduled task created", "WARN"),
+    (re.compile(r"powershell(?:\.exe)?\b.*\s-(?:e|en|enc|enco|encod|encode|encoded|encodedcommand)\s", re.I),
+     "T1059.001", "Encoded PowerShell command", "HIGH"),
+    (re.compile(r"\bwevtutil(?:\.exe)?\s+(?:cl|clear-log)\b", re.I), "T1070.001", "Event log cleared", "HIGH"),
 ]
+
+# Windows events that are a finding on their own: kind -> (MITRE id, title, severity)
+SENSITIVE_EVENTS = {
+    "account_created": ("T1136.001", "Local account created", "HIGH"),
+    "log_cleared": ("T1070.001", "Event log cleared", "HIGH"),
+}
+
+
+def _command(e: dict) -> str:
+    return e.get("command") or e["event_summary"].split(": ", 1)[-1]
 
 
 def rule_sensitive_commands(events):
-    """R8: group risky sudo commands per host + user + technique."""
+    """R8: group risky commands (sudo / Windows processes) and risky Windows events per host + user + technique."""
     grouped = defaultdict(list)
     for e in events:
-        if e.get("kind") != "sudo":
+        kind = e.get("kind")
+        if kind in SENSITIVE_EVENTS:
+            grouped[(e.get("host"), e["username"]) + SENSITIVE_EVENTS[kind]].append(e)
             continue
-        command = e["event_summary"].split(": ", 1)[-1]
+        if kind not in ("sudo", "process"):
+            continue
+        command = _command(e)
         for pattern, mitre, title, severity in SENSITIVE_COMMANDS:
             if pattern.search(command):
                 grouped[(e.get("host"), e["username"], mitre, title, severity)].append(e)
     found = []
     for (host, user, mitre, title, severity), hits in grouped.items():
-        cmds = "; ".join(sorted({h["event_summary"].split(": ", 1)[-1] for h in hits}))
+        cmds = "; ".join(sorted({_command(h) for h in hits}))
         found.append(_detection(f"R8-{mitre}", severity, mitre, title,
                                 f"'{user}' on {host}: {cmds}", hits, user=user))
     return found
@@ -222,8 +283,10 @@ def rule_attack_patterns(events):
 
 def rule_lateral_movement(events):
     """
-    R6: a successful SSH login to ANOTHER server soon after web-shell activity.
-    This only works if both logs are on the same (UTC, skew-corrected) clock -
+    R6: a successful SSH login to ANOTHER server soon after web-shell activity, that is either
+    from the web-shell attacker's address or new for that account (it never logged in to that
+    server from that address before the web shell). This only works if both logs are on the same
+    (UTC, skew-corrected) clock -
     which is exactly what scenario 3 demonstrates. A login to the web server itself
     (its own access.log + auth.log) is not lateral movement, so it is not flagged here.
     """
@@ -231,21 +294,40 @@ def rule_lateral_movement(events):
     shells = [e for e in events if e.get("attack") == "webshell" and e.get("status") == 200]
     if not shells:
         return found, suspicious_logins
-    for login in (e for e in events if e.get("kind") == "auth_success"):
+    attacker_ips = {s["source_ip"] for s in shells if s.get("source_ip")}
+    logins = [e for e in events if e.get("kind") == "auth_success"]
+    # When each account first logged in from each address on each machine. A login that repeats
+    # an earlier habit (same account, same address, same machine, first seen before the web shell)
+    # is routine admin work, not a pivot: without this a busy server would flag every login.
+    first_seen = {}
+    for e in logins:
+        first_seen.setdefault(_habit(e), e["dt"])
+    for login in logins:
         before = [s for s in shells
                   if _other_host(s, login)
                   and 0 <= (login["dt"] - s["dt"]).total_seconds() <= config.LATERAL_WINDOW_SECONDS]
-        if before:
-            gap = int((login["dt"] - before[-1]["dt"]).total_seconds())
-            shell_where = before[-1].get("host") or before[-1]["source_file"]
-            found.append(_detection(
-                "R6-lateral-movement", "HIGH", "T1021.004",
-                "Possible lateral movement after web shell",
-                f"'{login['username']}' logged in to {login.get('host')} from {login['source_ip']} "
-                f"{gap} seconds after web-shell activity on {shell_where}.",
-                [before[-1], login], ip=login["source_ip"], user=login["username"]))
-            suspicious_logins.append(login)
+        if not before:
+            continue
+        from_attacker = login.get("source_ip") in attacker_ips
+        if not from_attacker and first_seen[_habit(login)] < before[0]["dt"]:
+            continue
+        gap = int((login["dt"] - before[-1]["dt"]).total_seconds())
+        shell_where = before[-1].get("host") or before[-1]["source_file"]
+        why = ("from the web-shell attacker's own address" if from_attacker else
+               f"the first time '{login['username']}' logged in from {login['source_ip']} in these logs")
+        found.append(_detection(
+            "R6-lateral-movement", "HIGH", "T1021.004",
+            "Possible lateral movement after web shell",
+            f"'{login['username']}' logged in to {login.get('host')} from {login['source_ip']} "
+            f"{gap} seconds after web-shell activity on {shell_where}, {why}.",
+            [before[-1], login], ip=login["source_ip"], user=login["username"]))
+        suspicious_logins.append(login)
     return found, suspicious_logins
+
+
+def _habit(login: dict) -> tuple:
+    return ((login.get("username") or "").lower(), login.get("source_ip"),
+            _short_host(login.get("host") or login["source_file"]))
 
 
 def _short_host(name: str) -> str:
@@ -281,7 +363,7 @@ def rule_distributed_brute_force(events, flagged_ips: set):
             found.append(_detection(
                 "R9-distributed-brute-force", "HIGH", "T1110",
                 "Possible distributed brute force",
-                f"{len(streak)} failed SSH logins for '{user}' on {host} from {len(ips)} different IPs "
+                f"{len(streak)} failed {_logins(streak)} for '{user}' on {host} from {len(ips)} different IPs "
                 f"({shown}); no single IP crossed the per-IP brute-force threshold.",
                 streak, user=user))
     return found

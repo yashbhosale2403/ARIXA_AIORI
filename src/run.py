@@ -5,6 +5,12 @@ run.py - command-line entry point.
     python run.py verify                              re-check evidence hashes (OK / MISMATCH)
     python run.py report                              export the incident report
     python run.py demo                                fresh run on all three sample scenarios
+    python run.py validate                            score the tool against the three scenarios
+    python run.py clock [--apply SOURCE SECONDS]      check every server's clock from its own logs
+    python run.py export                              Timesketch JSONL, plaso l2t CSV, STIX 2.1 IOCs
+    python run.py bundle [--timestamp [--tsa URL]]    signed case ZIP (+ RFC 3161 time stamp if asked)
+    python run.py verify-bundle ZIP [--key FINGERPRINT]  check a case ZIP offline
+    python run.py bench [--lines 1000000]             speed + memory on synthetic logs of growing size
 """
 import argparse
 import sys
@@ -94,6 +100,9 @@ def cmd_validate() -> bool:
             if not c["ok"]:
                 print(f"           {c['name']}: expected {c['expected']}, tool {c['actual']}")
 
+    c = v["clock_check"]
+    print(f"\n  [{'PASS' if c['passed'] else 'FAIL'}] Clock check, blind: {c['text']}")
+
     print("\nWhy UTC + clock-skew correction matters (scenario 3):")
     from src.validate import clock_comparison
     views = clock_comparison()["views"]
@@ -101,7 +110,95 @@ def cmd_validate() -> bool:
                        ("utc_fixed", "UTC + skew fix  ")):
         verdict = views[key]["verdict"]
         print(f"  {label}: {'DETECTED' if verdict['detected'] else 'missed  '} - {verdict['text']}")
-    return v["passed"] == v["total"]
+    return v["passed"] == v["total"] and c["passed"]
+
+
+def cmd_clock(apply=None) -> None:
+    """Show what the logs say about each server's clock; optionally apply a new skew to one source."""
+    from src import clockcheck
+    if apply:
+        source, seconds = apply[0], int(float(apply[1]))
+        r = pipeline.reparse_source(source, seconds, "set with run.py clock --apply")
+        print(f"  {r['source']}: skew {r['old_skew']:+d} s -> {r['new_skew']:+d} s; {r['events']} events, "
+              f"{r['detections']} detections now (recorded in the chain of custody)")
+    conn = database.connect()
+    findings = clockcheck.check(conn, pipeline.load_source_settings())
+    conn.close()
+    if not findings:
+        print("  No clock evidence in these logs (no clock-sync lines, no records shared between sources).")
+    for f in findings:
+        print(f"  [{'OK' if f['status'] == 'consistent' else 'FIX'}] {clockcheck.summary_line(f)}")
+        print(f"        {f['explain']}")
+        for line in f["evidence"][:1]:
+            print(f"        evidence: {line[:150]}")
+        if f["status"] != "consistent":
+            print(f"        apply:    python run.py clock --apply {f['source']} {f['suggested_skew']}")
+
+
+def cmd_export() -> None:
+    """Write the timeline for other tools into output/exports/."""
+    from src import exports
+    conn = database.connect()
+    written = exports.write_all(conn, config.OUTPUT_DIR / "exports")
+    conn.close()
+    for name, path in written.items():
+        print(f"  {name:28s} {path.stat().st_size / 1024:8.1f} KB  {path}")
+
+
+def cmd_bundle(timestamp: bool, tsa_url, out) -> None:
+    """Write the sealed case ZIP. The time stamp is opt-in: only the seal's SHA-256 is sent."""
+    from datetime import datetime, timezone
+    from pathlib import Path
+    conn = database.connect()
+    if timestamp:
+        from src import seal
+        print(f"  Asking {seal.tsa_url(tsa_url)} for a time stamp "
+              "(sends only a SHA-256 hash)...")
+    case = report.seal_case(conn, timestamp=timestamp, tsa_url=tsa_url)
+    conn.close()
+    path = Path(out) if out else config.OUTPUT_DIR / \
+        f"forensic_case_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%MZ')}.zip"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(case["zip"])
+    s = case["seal"]
+    print(f"  Case ZIP  : {path}  ({len(case['zip']) / 1024:.0f} KB)")
+    print(f"  SHA-256   : {case['zip_sha256']}")
+    print(f"  Signed by : {s['signed_by'] or 'not signed'}")
+    if s["timestamp"]:
+        print(f"  Time stamp: {s['timestamp']['gen_time']} from {s['timestamp']['tsa'] or s['timestamp']['url']}")
+    for w in s["warnings"]:
+        print(f"  [!] {w}")
+    print("  Check it any time (offline):  python run.py verify-bundle " + str(path))
+
+
+def cmd_verify_bundle(path, key) -> bool:
+    from pathlib import Path
+    from src import seal
+    result = seal.verify_bundle(Path(path).read_bytes(), trusted_fingerprint=key)
+    for c in result["checks"]:
+        mark = {True: "PASS", False: "FAIL", None: " -- "}[c["ok"]]
+        print(f"  [{mark}] {c['name']}: {c['detail']}")
+    print("\n  " + ("Case ZIP intact." if result["ok"] else "Case ZIP FAILED verification."))
+    if result["ok"] and key is None and result["seal"] and result["seal"].get("public_key"):
+        print("  Compare the key fingerprint with the one the analyst gave you, or pass --key.")
+    return result["ok"]
+
+
+def cmd_bench(lines: int) -> bool:
+    from src import bench
+    print(f"Benchmark: synthetic auth + nginx logs with one planted attack, sizes {', '.join(f'{n:,}' for n in bench.sizes_for(lines))}"
+          " lines.\nEach size runs in its own process (hash, copy, parse, UTC, store, detect, report).\n")
+    result = bench.run(lines)
+    big = result["runs"][-1]
+    print(f"\n  Largest run: {big['lines']:,} lines ({big['input_mb']} MB) in {big['seconds']} s, "
+          f"peak memory {big['peak_memory_mb']} MB")
+    print("  Stages (s): " + ", ".join(f"{k} {v}" for k, v in big["stages"].items()))
+    print(f"  Planted attack: {'found' if big['attack_found'] else 'MISSED'} (rules {', '.join(big['rules_found'])}); "
+          f"alerts on the background noise: {len(big['false_alarms'])}")
+    for alarm in big["false_alarms"][:5]:
+        print(f"    - {alarm}")
+    print(f"\n  Wrote {config.OUTPUT_DIR / 'benchmark.json'} and {config.OUTPUT_DIR / 'benchmark.svg'}")
+    return all(r["attack_found"] for r in result["runs"])
 
 
 def cmd_demo() -> None:
@@ -132,6 +229,20 @@ def main() -> None:
     sub.add_parser("report", help="export the incident report")
     sub.add_parser("demo", help="run all three sample scenarios")
     sub.add_parser("validate", help="score the tool against the three scenarios")
+    p_clock = sub.add_parser("clock", help="check every server's clock from its own logs")
+    p_clock.add_argument("--apply", nargs=2, metavar=("SOURCE", "SECONDS"),
+                         help="re-parse SOURCE with this skew (recorded in the chain of custody)")
+    sub.add_parser("export", help="Timesketch JSONL, plaso l2t CSV and STIX 2.1 IOCs into output/exports/")
+    p_bundle = sub.add_parser("bundle", help="write the signed case ZIP into output/")
+    p_bundle.add_argument("--timestamp", action="store_true",
+                          help="add an RFC 3161 time stamp (sends only the seal's SHA-256 to the TSA)")
+    p_bundle.add_argument("--tsa", metavar="URL", help=f"time-stamping authority (default {config.TSA_URL})")
+    p_bundle.add_argument("--out", metavar="PATH", help="where to write the ZIP")
+    p_vb = sub.add_parser("verify-bundle", help="check a case ZIP: files, evidence, custody, signature, time stamp")
+    p_vb.add_argument("zip")
+    p_vb.add_argument("--key", metavar="FINGERPRINT", help="the signing-key fingerprint you trust")
+    p_bench = sub.add_parser("bench", help="speed and memory on synthetic logs (writes output/benchmark.*)")
+    p_bench.add_argument("--lines", type=int, default=1_000_000, help="largest size (default 1,000,000)")
     args = parser.parse_args()
 
     if args.command == "ingest":
@@ -144,6 +255,16 @@ def main() -> None:
         cmd_demo()
     elif args.command == "validate":
         sys.exit(0 if cmd_validate() else 1)
+    elif args.command == "clock":
+        cmd_clock(args.apply)
+    elif args.command == "export":
+        cmd_export()
+    elif args.command == "bundle":
+        cmd_bundle(args.timestamp or bool(args.tsa), args.tsa, args.out)
+    elif args.command == "bench":
+        sys.exit(0 if cmd_bench(args.lines) else 1)
+    elif args.command == "verify-bundle":
+        sys.exit(0 if cmd_verify_bundle(args.zip, args.key) else 1)
 
 
 if __name__ == "__main__":

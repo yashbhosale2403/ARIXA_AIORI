@@ -39,7 +39,7 @@ per-file table (time zone, skew, host), keep the defaults, click **Analyse 2 fil
 **Say:** "Each file is hashed with SHA-256 and copied read-only before we read a single line. Every
 timestamp goes to UTC with daylight saving and clock skew handled per file."
 
-**Show (Overview):** 155 events, **21 alerts, 3 critical**, 4 parsing gaps. The **MITRE ATT&CK kill
+**Show (Overview):** 156 events, **21 alerts, 3 critical**, 3 parsing gaps. The **MITRE ATT&CK kill
 chain** across the top, and the **attack graph** below it.
 
 ### 1:30 – 2:30 · The attack story
@@ -108,7 +108,7 @@ Then sidebar → **Delete** to remove the tampered evidence copy.
 
 | Problem | Fallback |
 |---|---|
-| Drag-and-drop does not work | Sidebar → **More: folder path or sample data** → **Reload sample scenarios** (85 events, 16 alerts) |
+| Drag-and-drop does not work | Sidebar → **More: folder path or sample data** → **Reload sample scenarios** (87 events, 16 alerts) |
 | Dashboard will not start | `python run.py demo`, then `python run.py validate` in the terminal |
 | Laptop or projector fails | Play the backup video |
 

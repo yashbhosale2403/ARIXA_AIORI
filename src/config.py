@@ -23,6 +23,14 @@ TIMING_PATH = OUTPUT_DIR / "triage_times.json"     # how long each run took
 REPORT_MD_PATH = OUTPUT_DIR / "incident_report.md"
 REPORT_PDF_PATH = OUTPUT_DIR / "incident_report.pdf"
 AI_SUMMARY_PATH = OUTPUT_DIR / "ai_summary.json"   # saved AI narrative (optional)
+SOURCE_SETTINGS_PATH = OUTPUT_DIR / "source_settings.json"   # time zone / skew each source was parsed with
+
+# Case seal (src/seal.py). The private key signs every case ZIP; keep it out of git (keys/ is ignored).
+# Set ARIXA_SIGNING_KEY to the path of your own Ed25519 PEM key to use that one instead.
+SIGNING_KEY_PATH = PROJECT_DIR / "keys" / "case_signing_ed25519.pem"
+# RFC 3161 time-stamping authority, used ONLY when the analyst asks for a time stamp. Only the
+# SHA-256 of the case seal (32 bytes) is sent. Override with the ARIXA_TSA_URL environment variable.
+TSA_URL = "http://timestamp.digicert.com"
 
 # ---------------------------------------------------------------------------
 # Time settings
