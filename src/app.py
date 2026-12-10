@@ -286,6 +286,11 @@ elif all(c["status"] == "OK" for c in checks):
 else:
     bad = sum(1 for c in checks if c["status"] != "OK")
     ev_chip = f'<span class="chip bad">&#9679; Integrity failure: {bad} file(s)</span>'
+custody_chain = evidence.verify_custody()
+if custody_chain["status"] == "BROKEN":
+    ev_chip += f'<span class="chip bad">&#9679; Custody log tampered (line {custody_chain["line"]})</span>'
+elif custody_chain["status"] == "OK":
+    ev_chip += '<span class="chip ok">&#9679; Custody chain intact</span>'
 ai_chip = ('<span class="chip ai">AI assist enabled</span>' if ai_on
            else '<span class="chip">AI assist off</span>')
 head_col, mode_col = st.columns([7, 1.3], vertical_alignment="center")
@@ -416,16 +421,32 @@ with st.sidebar:
     dropped = st.file_uploader(
         ":material/upload: Drop auth.log / access.log files here", accept_multiple_files=True,
         key=f"uploader_{st.session_state.upload_round}",
-        help="Linux auth.log or Nginx/Apache access.log. Each file is hashed, copied read-only "
+        help="Linux auth.log or Nginx/Apache access.log, including rotated copies such as "
+             "auth.log.1 or auth.log.2.gz. Each file is hashed, copied read-only "
              "into evidence/ and recorded in the chain of custody.")
     if dropped:
-        u1, u2 = st.columns([1.7, 1])
-        upload_tz = u1.selectbox("Time zone", TIMEZONES, index=TIMEZONES.index(config.DEFAULT_TIMEZONE),
-                                 help="Used for auth.log lines, which carry no time zone. "
-                                      "access.log lines include their own offset.")
-        upload_skew = u2.number_input("Skew (s)", value=0, step=30,
-                                      help="Seconds ADDED to every time. A clock 3 minutes slow needs 180.")
-        if st.button(f"Analyse {len(dropped)} file(s)", icon=":material/rocket_launch:",
+        # One row per file: every file can come from a different server with its own
+        # time zone, its own clock error and its own name.
+        names = list(dict.fromkeys(Path(uf.name).name for uf in dropped))   # same file dropped twice -> once
+        st.caption("Settings per file. Time zone is used for syslog lines without an offset "
+                   "(access.log lines carry their own). Skew = seconds ADDED to every time: a clock "
+                   "3 minutes slow needs 180. Host names a web log's server (auth.log lines name it).")
+        plan = st.data_editor(
+            pd.DataFrame({"File": names, "Time zone": [config.DEFAULT_TIMEZONE] * len(names),
+                          "Skew (s)": [0] * len(names), "Host": [""] * len(names)}),
+            key=f"upload_plan_{st.session_state.upload_round}", hide_index=True, width="stretch",
+            disabled=["File"], num_rows="fixed",
+            # Widths add up to the sidebar's ~256 px so all four columns show without scrolling.
+            column_config={
+                "File": st.column_config.TextColumn(width=72, help="Hover a cell to see the full name."),
+                "Time zone": st.column_config.SelectboxColumn(options=TIMEZONES, required=True, width=92),
+                "Skew (s)": st.column_config.NumberColumn("Skew", step=1, format="%d", required=True, width=44,
+                                                          help="Seconds ADDED to every time in this file."),
+                "Host": st.column_config.TextColumn(width=48, help="Optional. e.g. web01 for that server's access.log, "
+                                                         "so a login to web01 itself is not called lateral "
+                                                         "movement."),
+            })
+        if st.button(f"Analyse {len(names)} file(s)", icon=":material/rocket_launch:",
                      type="primary", width="stretch"):
             folder = config.UPLOADS_DIR / f"upload_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
             folder.mkdir(parents=True, exist_ok=True)
@@ -433,12 +454,16 @@ with st.sidebar:
             for uf in dropped:
                 target = folder / Path(uf.name).name          # keep only the file name, never a path
                 target.write_bytes(uf.getvalue())
-                if target not in saved:                       # same file dropped twice -> once
+                if target not in saved:
                     saved.append(target)
+            per_file = {folder / row["File"]: {
+                "timezone": row["Time zone"] if pd.notna(row["Time zone"]) else config.DEFAULT_TIMEZONE,
+                "skew_seconds": int(row["Skew (s)"]) if pd.notna(row["Skew (s)"]) else 0,
+                "host": str(row["Host"]).strip() if pd.notna(row["Host"]) else ""}
+                for _, row in plan.iterrows()}
             s = analyse_with_loading(
                 f"Analysing {len(saved)} log file{'s' if len(saved) != 1 else ''}", len(saved),
-                lambda progress: pipeline.ingest(saved, verbose=False, progress=progress,
-                                                 overrides={"timezone": upload_tz, "skew_seconds": int(upload_skew)}))
+                lambda progress: pipeline.ingest(saved, verbose=False, progress=progress, per_file=per_file))
             st.session_state.upload_round += 1
             st.session_state.pop("f_time", None)
             st.session_state.nav = "timeline"
@@ -1149,6 +1174,14 @@ if NAV == "evidence":
         else:
             st.error("Integrity failure: at least one evidence file no longer matches its hash.",
                      icon=":material/error:")
+        chain = evidence.verify_custody()
+        if chain["status"] == "BROKEN":
+            st.error(f"Chain-of-custody log tampered: the hash chain breaks at line {chain['line']} "
+                     f"({chain['reason']}).", icon=":material/link_off:")
+        elif chain["status"] == "OK":
+            st.success(f"Chain-of-custody log intact: all {chain['sealed']} sealed entries verify "
+                       "(each is SHA-256 chained to the one before, so no line can be edited, removed "
+                       "or re-ordered unnoticed).", icon=":material/link:")
     if "report" in st.session_state:
         out = st.session_state["report"]
         r1, r2, _ = st.columns([1, 1, 2])
@@ -1173,11 +1206,9 @@ if NAV == "evidence":
                      hide_index=True, width="stretch")
 
     html_block('<div class="section" style="margin-top:12px">Chain of custody (newest first)</div>')
-    custody = []
-    for line in reversed(evidence.read_custody_log()[-300:]):
-        parts = line.split(" | ", 2)
-        if len(parts) == 3:
-            custody.append({"Time (UTC)": parts[0], "Action": parts[1], "Details": parts[2]})
+    custody = [{"Time (UTC)": c["time"], "Action": c["action"], "Details": c["details"],
+                "Seal": (c["seal"] or "-")[:16]}
+               for c in reversed(evidence.custody_entries()[-300:])]
     if custody:
         actions = sorted({c["Action"] for c in custody})
         show = st.pills("Action type", actions, selection_mode="multi", key="custody_filter")

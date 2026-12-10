@@ -27,7 +27,7 @@ Oct  9 02:35:02 bastion01 sudo:   deploy : TTY=pts/1 ; PWD=/home/deploy ; USER=r
 Oct  9 02:35:02 bastion01 sudo: pam_unix(sudo:session): session opened for user root by deploy(uid=1003)
 Oct  9 02:36:40 bastion01 sudo:   deploy : TTY=pts/1 ; PWD=/home/deploy ; USER=root ; COMMAND=/usr/sbin/useradd -m support2
 Oct  9 02:41:15 bastion01 sshd[2231]: Disconnected from user deploy 203.0.113.45 port 40190
-2026-10-09T02:44:03.512318+05:30 bastion01 sshd[2240]: Connection closed by 10.0.0.30 port 52000 [preauth]
+{"__REALTIME_TIMESTAMP":"1791494043512318","_HOSTNAME":"bastion01","SYSLOG_IDENTIFIER":"sshd","_PID":"2240","MESSAGE":"Connection closed by 10.0.0.30 port 52000 [preauth]"}
 Oct  9 02:45:00 bastion01 sshd[2250]: Failed password for alice from 10.0.0.21 port 51100 ssh2
 Oct  9 02:45:06 bastion01 sshd[2250]: Accepted password for alice from 10.0.0.21 port 51100 ssh2
 Oct  9 02:5

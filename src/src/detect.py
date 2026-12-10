@@ -7,13 +7,16 @@ it looks for and which MITRE ATT&CK technique it relates to (as a text label).
 Rules:
   R1  5+ failed logins from one IP in a short window       -> HIGH     T1110   brute force
   R2  failed-login streak, then a success from the same IP -> CRITICAL T1078   successful brute force (valid account)
-  R3  burst of 404s on many different paths from one IP   -> WARN     T1595   scanning
+  R3  10+ 404s in 5 min on many different paths, one IP    -> WARN     T1595   scanning
   R4  scan followed by a 200 to an unusual path            -> HIGH     T1190   scan then exploit
-  R5  request containing SQLi / LFI / web-shell patterns   -> HIGH/CRIT T1190 / T1505.003
-  R6  server login shortly after web-shell activity        -> HIGH     T1021   possible lateral movement
+  R5  request with a web shell, Log4Shell, SQLi, path traversal, command injection or XSS
+      pattern (URL-decoded up to 3 times)                  -> WARN..CRITICAL  T1190 / T1505.003
+  R6  login to ANOTHER host shortly after web-shell activity -> HIGH   T1021   possible lateral movement
   R7  sudo shortly after a suspicious login                -> HIGH     T1548   privilege escalation
   R8  sudo command that is risky on its own (read /etc/shadow, add a user, change cron,
       add an SSH key, set SUID, dump a database)          -> WARN/HIGH, technique per command
+  R9  one account guessed from 5+ IPs (10+ failures in 10 min), each IP below the R1
+      threshold                                            -> HIGH     T1110   distributed brute force
 """
 import re
 from collections import defaultdict
@@ -28,8 +31,10 @@ from src import database, normalize, parsers
 def _load(conn) -> list[dict]:
     """All events, sorted by UTC time, with extra details re-read from the raw line."""
     events = database.all_events(conn)
+    hosts = parsers.analyst_hosts(database.get_source_notes(conn))
     for e in events:
         e.update(parsers.details_from_raw(e["log_format"], e["raw_log"]))
+        e["host"] = parsers.host_for(e["source_file"], e, hosts)    # None if a web log's host is unknown
         e["dt"] = normalize.from_iso(e["timestamp_utc"])
     return events
 
@@ -170,6 +175,9 @@ def rule_scan_then_exploit(events):
         for burst in _streaks(not_found, config.SCAN_WINDOW_SECONDS):
             if len(burst) < config.SCAN_MIN_404S:
                 continue
+            # 10 of them must fall inside 5 minutes: a slow trickle of 404s is not a scan burst.
+            if not _has_dense_window(burst, config.SCAN_MIN_404S, config.SCAN_WINDOW_SECONDS):
+                continue
             # A scanner probes many DIFFERENT paths; a broken update client repeats the same one.
             if len({e["path"] for e in burst}) < config.SCAN_MIN_DISTINCT_PATHS:
                 continue
@@ -196,19 +204,14 @@ def rule_scan_then_exploit(events):
 
 
 def rule_attack_patterns(events):
-    """R5: any request whose path looks like SQL injection, file inclusion or a web shell."""
+    """R5: any request that looks like a web shell, Log4Shell, SQLi, traversal, command injection or XSS."""
     found = []
     grouped = defaultdict(list)
     for e in events:
         if e.get("kind") == "http" and e.get("attack"):
             grouped[(e["source_ip"], e["attack"])].append(e)
-    labels = {
-        "sqli": ("HIGH", "T1190", "SQL injection attempt"),
-        "lfi": ("HIGH", "T1190", "Path traversal / file inclusion attempt"),
-        "webshell": ("CRITICAL", "T1505.003", "Web shell access"),
-    }
     for (ip, attack), hits in grouped.items():
-        severity, mitre, title = labels[attack]
+        severity, mitre, title = parsers.ATTACK_LABELS[attack]
         ok = sum(1 for h in hits if h["status"] == 200)
         found.append(_detection(
             f"R5-{attack}", severity, mitre, title,
@@ -219,9 +222,10 @@ def rule_attack_patterns(events):
 
 def rule_lateral_movement(events):
     """
-    R6: a successful SSH login to a server soon after web-shell activity elsewhere.
+    R6: a successful SSH login to ANOTHER server soon after web-shell activity.
     This only works if both logs are on the same (UTC, skew-corrected) clock -
-    which is exactly what scenario 3 demonstrates.
+    which is exactly what scenario 3 demonstrates. A login to the web server itself
+    (its own access.log + auth.log) is not lateral movement, so it is not flagged here.
     """
     found, suspicious_logins = [], []
     shells = [e for e in events if e.get("attack") == "webshell" and e.get("status") == 200]
@@ -229,18 +233,58 @@ def rule_lateral_movement(events):
         return found, suspicious_logins
     for login in (e for e in events if e.get("kind") == "auth_success"):
         before = [s for s in shells
-                  if s["source_file"] != login["source_file"]
+                  if _other_host(s, login)
                   and 0 <= (login["dt"] - s["dt"]).total_seconds() <= config.LATERAL_WINDOW_SECONDS]
         if before:
             gap = int((login["dt"] - before[-1]["dt"]).total_seconds())
+            shell_where = before[-1].get("host") or before[-1]["source_file"]
             found.append(_detection(
                 "R6-lateral-movement", "HIGH", "T1021.004",
                 "Possible lateral movement after web shell",
                 f"'{login['username']}' logged in to {login.get('host')} from {login['source_ip']} "
-                f"{gap} seconds after web-shell activity on {before[-1]['source_file']}.",
+                f"{gap} seconds after web-shell activity on {shell_where}.",
                 [before[-1], login], ip=login["source_ip"], user=login["username"]))
             suspicious_logins.append(login)
     return found, suspicious_logins
+
+
+def _short_host(name: str) -> str:
+    return name.lower().split(".")[0]          # WEB01.corp.local and web01 are the same machine
+
+
+def _other_host(shell: dict, login: dict) -> bool:
+    """True if the login happened on a different machine from the web shell."""
+    if shell.get("host") and login.get("host"):
+        return _short_host(shell["host"]) != _short_host(login["host"])
+    # The web log's host is unknown (e.g. an upload called just 'access.log'): fall back to
+    # 'different log file', and let the analyst name the host at upload to be precise.
+    return shell["source_file"] != login["source_file"]
+
+
+def rule_distributed_brute_force(events, flagged_ips: set):
+    """
+    R9: many IPs guessing the SAME account, each staying under the per-IP R1 threshold
+    (a botnet spreading its attempts so no single address looks noisy).
+    """
+    found = []
+    by_account = defaultdict(list)
+    for e in events:
+        if e.get("kind") == "auth_fail" and e.get("username") and e.get("source_ip") not in flagged_ips:
+            by_account[(e.get("host"), e["username"])].append(e)
+    for (host, user), fails in by_account.items():
+        for streak in _streaks(fails, config.DISTRIBUTED_WINDOW_SECONDS):
+            ips = sorted({e["source_ip"] for e in streak})
+            if len(ips) < config.DISTRIBUTED_MIN_IPS or \
+                    not _has_dense_window(streak, config.DISTRIBUTED_MIN_FAILS, config.DISTRIBUTED_WINDOW_SECONDS):
+                continue
+            shown = ", ".join(ips[:5]) + (f" and {len(ips) - 5} more" if len(ips) > 5 else "")
+            found.append(_detection(
+                "R9-distributed-brute-force", "HIGH", "T1110",
+                "Possible distributed brute force",
+                f"{len(streak)} failed SSH logins for '{user}' on {host} from {len(ips)} different IPs "
+                f"({shown}); no single IP crossed the per-IP brute-force threshold.",
+                streak, user=user))
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +294,8 @@ def run_detections(conn) -> list[dict]:
     events = _load(conn)
     brute, brute_logins = rule_brute_force(events)
     lateral, lateral_logins = rule_lateral_movement(events)
-    detections = (brute + lateral
+    flagged = {d["source_ip"] for d in brute if d["rule"] == "R1-brute-force"}
+    detections = (brute + rule_distributed_brute_force(events, flagged) + lateral
                   + rule_privilege_escalation(events, brute_logins + lateral_logins)
                   + rule_sensitive_commands(events)
                   + rule_scan_then_exploit(events)

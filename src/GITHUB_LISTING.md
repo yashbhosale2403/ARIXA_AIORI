@@ -36,7 +36,7 @@ access logs from many servers into one trustworthy UTC incident timeline. It doe
 - **Protects the evidence:** every file is hashed with SHA-256 and every action is logged in a
   chain of custody.
 - **Fixes time:** it corrects time zones, daylight saving time and clock skew.
-- **Detects attacks:** 8 rules mapped to MITRE ATT&CK, from brute force and web exploits to
+- **Detects attacks:** 9 rules mapped to MITRE ATT&CK, from brute force and web exploits to
   lateral movement and privilege escalation.
 - **Shows the attack:** a kill chain and an attack graph in an interactive Streamlit dashboard.
 

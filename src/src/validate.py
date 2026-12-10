@@ -49,8 +49,11 @@ RULE_NAMES = {
     "R1-brute-force": "Brute force", "R2-successful-brute-force": "Successful brute force",
     "R3-web-scan": "Web scan", "R4-scan-then-exploit": "Scan then exploit",
     "R5-sqli": "SQL injection", "R5-lfi": "Path traversal", "R5-webshell": "Web shell",
+    "R5-cmdi": "Command injection", "R5-xss": "Cross-site scripting", "R5-log4shell": "Log4Shell",
     "R6-lateral-movement": "Lateral movement", "R7-privilege-escalation": "Privilege use",
     "R8-T1003.008": "Read /etc/shadow", "R8-T1136.001": "Account created", "R8-T1005": "Database dumped",
+    "R8-T1098.004": "SSH key added", "R8-T1053.003": "Cron changed", "R8-T1548.001": "SUID bit set",
+    "R9-distributed-brute-force": "Distributed brute force",
 }
 
 PATH_SETTINGS = ("EVIDENCE_DIR", "OUTPUT_DIR", "MANIFEST_PATH", "CUSTODY_LOG_PATH", "DB_PATH",

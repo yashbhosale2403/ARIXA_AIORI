@@ -47,6 +47,8 @@ SEVERITY_RANK = database.SEVERITY_RANK
 # Short edge labels for the risky-command techniques (keeps the graph compact).
 SHORT_LABELS = {"T1003.008": "read /etc/shadow", "T1136.001": "add user", "T1098.004": "add SSH key",
                 "T1053.003": "edit cron", "T1548.001": "set SUID", "T1005": "dump DB"}
+R5_LABELS = {"R5-sqli": "SQL injection", "R5-lfi": "path traversal", "R5-cmdi": "command injection",
+             "R5-xss": "XSS", "R5-log4shell": "Log4Shell"}
 
 
 def kill_chain(detections: list) -> list[dict]:
@@ -77,12 +79,14 @@ def _is_internal(ip: str) -> bool:
         return False
 
 
-def _host(event: dict, details: dict) -> str:
+def _host(event: dict, details: dict, hosts: dict = None) -> str:
     """Host name from the syslog header, or a short name for a web server log."""
     if details.get("host"):
         return details["host"]
-    path = PurePosixPath(event["source_file"])
-    name = path.parent.name if path.stem in ("access", "auth") else path.stem.replace("_access", "")
+    name = parsers.host_for(event["source_file"], details, hosts)
+    if not name:                                   # host unknown: name it after the upload folder
+        path = PurePosixPath(event["source_file"])
+        name = path.parent.name or path.stem
     return f"web server\n{name}"
 
 
@@ -128,6 +132,7 @@ def _build(conn, detections: list) -> "_Graph":
       host -> account -> root       (logged in as, then sudo)
     """
     g = _Graph()
+    hosts = parsers.analyst_hosts(database.get_source_notes(conn))
     for d in detections:
         events = database.get_events_by_ids(conn, d["event_ids"])
         for e in events:
@@ -139,11 +144,11 @@ def _build(conn, detections: list) -> "_Graph":
             return g.node(f"ip:{ip}", ip, kind)
 
         def host_node(e):
-            h = _host(e, e["details"])
+            h = _host(e, e["details"], hosts)
             return g.node(f"host:{h}", h, "host")
 
         def account_node(e, user=None):
-            h = _host(e, e["details"])
+            h = _host(e, e["details"], hosts)
             user = user or e["username"]
             kind = "privileged" if user in ("root", "postgres", "Administrator") else "account"
             return g.node(f"acct:{h}:{user}", user, kind)
@@ -156,20 +161,24 @@ def _build(conn, detections: list) -> "_Graph":
         elif rule == "R2-successful-brute-force":
             g.edge(ip_node(d["source_ip"]), host_node(first), "SSH login", sev)
             g.edge(host_node(first), account_node(first), "valid account", sev)
+        elif rule == "R9-distributed-brute-force":
+            n_ips = len({e["source_ip"] for e in events})
+            swarm = g.node(f"swarm:{_host(first, first['details'], hosts)}:{first['username']}",
+                           f"{n_ips} IPs\n(distributed)", "attacker")
+            g.edge(swarm, host_node(first), f"guess '{first['username']}' x{len(events)}", sev)
         elif rule == "R3-web-scan":
             g.edge(ip_node(d["source_ip"]), host_node(first), f"scan {len(events)}x404", sev)
-        elif rule in ("R5-sqli", "R5-lfi"):
-            g.edge(ip_node(d["source_ip"]), host_node(first),
-                   "SQL injection" if rule == "R5-sqli" else "path traversal", sev)
+        elif rule.startswith("R5-") and rule != "R5-webshell":
+            g.edge(ip_node(d["source_ip"]), host_node(first), R5_LABELS.get(rule, d["title"]), sev)
         elif rule == "R5-webshell":
             path = first["details"].get("path", "").split("?")[0]
-            shell = g.node(f"shell:{_host(first, first['details'])}:{path}", f"web shell\n{path}", "shell")
+            shell = g.node(f"shell:{_host(first, first['details'], hosts)}:{path}", f"web shell\n{path}", "shell")
             g.edge(ip_node(d["source_ip"]), host_node(first), "uploads shell", sev)
             g.edge(host_node(first), shell, f"{len(events)} commands", sev)
         elif rule == "R6-lateral-movement" and len(events) >= 2:
             shell_evt, login = events[0], events[-1]
             path = shell_evt["details"].get("path", "").split("?")[0]
-            shell = g.node(f"shell:{_host(shell_evt, shell_evt['details'])}:{path}",
+            shell = g.node(f"shell:{_host(shell_evt, shell_evt['details'], hosts)}:{path}",
                            f"web shell\n{path}", "shell")
             pivot = ip_node(login["source_ip"])
             g.edge(shell, pivot, "pivot", sev)

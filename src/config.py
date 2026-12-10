@@ -73,6 +73,10 @@ SCAN_MIN_DISTINCT_PATHS = 8        # ... across this many DIFFERENT paths. Tuned
                                    # update clients re-request the same 1-2 missing files (not a scan).
 EXPLOIT_AFTER_SCAN_SECONDS = 1800  # a 200 to an odd path within 30 min of the scan
 LATERAL_WINDOW_SECONDS = 900       # server login within 15 min of a web-shell hit
+DISTRIBUTED_MIN_IPS = 5            # failed logins for ONE account from this many different IPs ...
+DISTRIBUTED_MIN_FAILS = 10         # ... this many failures in total ...
+DISTRIBUTED_WINDOW_SECONDS = 600   # ... within 10 minutes = distributed brute force (each IP stays
+                                   # under the per-IP R1 threshold, so R1 alone would miss it)
 
 # ---------------------------------------------------------------------------
 # Triage-time comparison

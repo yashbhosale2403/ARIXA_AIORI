@@ -125,8 +125,13 @@ def build_markdown(conn) -> str:
     for m in manifest:
         md.append(f"| {m['source_label']} | {m['evidence_file']} | `{m['sha256']}` | "
                   f"{m['size_bytes']} | {m['ingested_utc']} | {verify.get(m['evidence_file'], '?')} |")
+    chain = evidence.verify_custody()
+    chain_text = {"OK": f"hash chain intact, {chain['sealed']} sealed entries, latest seal `{chain['head']}`",
+                  "EMPTY": "empty",
+                  "BROKEN": f"**HASH CHAIN BROKEN at line {chain['line']}** - {chain['reason']}"}[chain["status"]]
     md.append(f"\nChain of custody: `{config.CUSTODY_LOG_PATH.name}` "
-              f"({len(evidence.read_custody_log())} entries).\n")
+              f"({len(evidence.read_custody_log())} entries, {chain_text}). Each entry is sealed with "
+              "SHA-256(previous seal + entry), so any edited, deleted or re-ordered line is detected.\n")
 
     md.append("## 6. Time normalisation and assumptions\n")
     md.append("Every timestamp was converted to UTC. The following assumptions and "
@@ -251,7 +256,10 @@ detections.csv              rule-based detections with MITRE ATT&CK labels
 parsing_gaps.csv            lines that could not be parsed
 evidence_manifest.json      SHA-256, size and collection time of every evidence copy
 evidence/                   the read-only evidence copies themselves
-chain_of_custody.log        append-only log of every action
+chain_of_custody.log        append-only log of every action; each line ends with
+                            chain=SHA-256(previous line's chain value + this line without it),
+                            the first line chaining to 64 zeros (or, if older unsealed
+                            lines come first, to the SHA-256 of those lines)
 Re-hash the files in evidence/ and compare with evidence_manifest.json to confirm integrity.
 """
 

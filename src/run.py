@@ -46,6 +46,12 @@ def cmd_verify() -> bool:
             print(f"             actual   {r['actual_sha256']}")
     ok = all(r["status"] == "OK" for r in results)
     print("  All evidence intact." if ok else "  WARNING: evidence does not match the manifest!")
+    chain = evidence.verify_custody()
+    if chain["status"] == "BROKEN":
+        print(f"  WARNING: chain-of-custody log tampered at line {chain['line']}: {chain['reason']}")
+        return False
+    print(f"  Chain-of-custody log intact: {chain['sealed']} sealed entries"
+          + (f" (+{chain['legacy']} older unsealed, covered by the first seal)" if chain["legacy"] else "") + ".")
     return ok
 
 

@@ -2,15 +2,21 @@
 parsers.py - reads log lines and pulls out the useful fields.
 
 Two formats are supported:
-  * 'Linux Auth'   - syslog style, e.g.
+  * 'Linux Auth'   - syslog style, classic or ISO-timestamped (Ubuntu 24.04+, journalctl -o short-iso), e.g.
         Oct  9 02:31:07 bastion01 sshd[2203]: Failed password for root from 203.0.113.45 port 40112 ssh2
+        2026-10-09T02:31:07.512318+05:30 bastion01 sshd[2203]: Failed password for root from ...
   * 'Nginx Access' - NCSA combined style (Nginx and Apache), e.g.
         203.0.113.99 - - [09/Oct/2026:11:02:00 +0530] "GET /admin/ HTTP/1.1" 404 153 "-" "agent"
 
 Any line that matches neither format is NOT silently dropped: it becomes a
 "parsing gap" with the reason, so the analyst can see what was missed.
+
+Rotated logs compressed by logrotate (auth.log.2.gz) are read through gzip; they are
+recognised by their first bytes, not their name.
 """
+import gzip
 import re
+import zlib
 from urllib.parse import unquote_plus
 
 from src import normalize
@@ -25,6 +31,14 @@ ACCESS = "Nginx Access"
 SYSLOG_RE = re.compile(
     r"^(?P<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(?P<day>\d{1,2})\s+"
     r"(?P<time>\d{2}:\d{2}:\d{2})\s+(?P<host>\S+)\s+"
+    r"(?P<program>[A-Za-z0-9_.\-/()]+?)(?:\[(?P<pid>\d+)\])?:\s*(?P<message>.*)$"
+)
+
+# Same line with an ISO-8601 / RFC 3339 timestamp instead (default rsyslog format on
+# Ubuntu 24.04+, and 'journalctl -o short-iso'). The offset is optional.
+ISO_SYSLOG_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?P<offset>Z|[+-]\d{2}:?\d{2})?)\s+"
+    r"(?P<host>\S+)\s+"
     r"(?P<program>[A-Za-z0-9_.\-/()]+?)(?:\[(?P<pid>\d+)\])?:\s*(?P<message>.*)$"
 )
 
@@ -57,20 +71,59 @@ AUTH_MESSAGES = [
      re.compile(r"Connection closed by (?P<ip>\S+)")),
 ]
 
-# Request paths that look like attacks. Used for severity and detection.
+# Request paths that look like attacks. Used for severity and detection. First match wins.
+SCRIPT = r"\.(?:php\d?|phtml|jsp|jspx|aspx?|ashx|cgi|pl)"
 ATTACK_PATTERNS = [
-    ("webshell", re.compile(r"(cmd|exec|command)=|shell\.php|/(uploads|static|img|images)/.*\.(php|jsp|aspx)", re.I)),
-    ("sqli", re.compile(r"union\s+select|'\s*or\s*'|'\s*or\s+1\s*=\s*1|sleep\(|;\s*drop\s", re.I)),
-    ("lfi", re.compile(r"\.\./|/etc/passwd|php://", re.I)),
+    # A script with a command parameter, a known web-shell name, or a script inside a folder
+    # that should only hold uploads / static files. A plain '?command=' on an API is NOT a shell.
+    ("webshell", re.compile(
+        SCRIPT + r"\?(?:[^#]*&)?(?:cmd|exec|execute|command)="
+        r"|\b(?:shell|c99|r57|wso|b374k|webshell)" + SCRIPT +
+        r"|/(?:uploads?|static|img|images|files|media|tmp)/[^?]*" + SCRIPT + r"\b", re.I)),
+    # Log4Shell (CVE-2021-44228) lookups, including the usual ${lower:j}ndi obfuscation.
+    ("log4shell", re.compile(r"\$\{[^}]{0,40}(?:jndi\s*:|\$\{|lower:|upper:|::-)", re.I)),
+    ("sqli", re.compile(
+        r"union(?:\s|/\*.*?\*/)+(?:all(?:\s|/\*.*?\*/)+)?select|'\s*or\s*'|'\s*or\s+\d+\s*=\s*\d+"
+        r"|\bsleep\s*\(|\bbenchmark\s*\(|\bwaitfor\s+delay\b|;\s*drop\s|information_schema", re.I)),
+    ("lfi", re.compile(r"\.\.[/\\]|/etc/(?:passwd|shadow)\b|php://|file://|/proc/self/", re.I)),
+    # OS command injection: a shell separator followed by a common command, or $( ... ).
+    ("cmdi", re.compile(
+        r"(?:;|\||&&|`)\s*(?:cat|ls|id|whoami|uname|wget|curl|nc|ncat|bash|sh|ping|rm|chmod|python3?|perl)\b"
+        r"|\$\([^)]*\)", re.I)),
+    ("xss", re.compile(
+        r"<\s*script|javascript\s*:|<[^>]*\bon(?:error|load|mouseover|focus)\s*=|document\.cookie", re.I)),
 ]
 
+# Severity, MITRE technique and title for each attack type (shared by the parser and rule R5).
+ATTACK_LABELS = {
+    "webshell": ("CRITICAL", "T1505.003", "Web shell access"),
+    "log4shell": ("CRITICAL", "T1190", "Log4Shell (JNDI lookup) attempt"),
+    "sqli": ("HIGH", "T1190", "SQL injection attempt"),
+    "lfi": ("HIGH", "T1190", "Path traversal / file inclusion attempt"),
+    "cmdi": ("HIGH", "T1190", "OS command injection attempt"),
+    "xss": ("WARN", "T1190", "Cross-site scripting (XSS) attempt"),
+}
 
-def attack_type(path: str):
-    """Return 'webshell', 'sqli', 'lfi' or None for a request path."""
-    decoded = unquote_plus(path)          # turn %27 into ' and + into space first
+
+def decode_url(text: str, rounds: int = 3) -> str:
+    """Undo URL encoding, repeatedly, so double-encoded payloads (%2527 -> %27 -> ') are seen too."""
+    for _ in range(rounds):
+        decoded = unquote_plus(text)          # %27 -> ' and + -> space
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def attack_type(path: str, agent: str = None):
+    """Return the attack type (see ATTACK_PATTERNS) or None for a request path / user agent."""
+    decoded = decode_url(path)
     for name, pattern in ATTACK_PATTERNS:
         if pattern.search(decoded):
             return name
+    # Log4Shell payloads are very often sent in the User-Agent header instead of the URL.
+    if agent and ATTACK_PATTERNS[1][1].search(decode_url(agent)):
+        return "log4shell"
     return None
 
 
@@ -105,11 +158,9 @@ def describe_auth(program: str, message: str) -> dict:
 def describe_access(g: dict) -> dict:
     """Work out kind, severity and summary for one web request."""
     status = int(g["status"])
-    attack = attack_type(g["path"])
-    if attack == "webshell":
-        severity = "CRITICAL"
-    elif attack in ("sqli", "lfi"):
-        severity = "HIGH"
+    attack = attack_type(g["path"], g.get("agent"))
+    if attack:
+        severity = ATTACK_LABELS[attack][0]
     elif status >= 500:
         severity = "WARN"
     else:
@@ -127,7 +178,7 @@ def details_from_raw(log_format: str, raw: str) -> dict:
     The detection rules use this, so the raw line stays the single source of truth.
     """
     if log_format == AUTH:
-        m = SYSLOG_RE.match(raw)
+        m = SYSLOG_RE.match(raw) or ISO_SYSLOG_RE.match(raw)
         if m:
             d = describe_auth(m["program"], m["message"])
             d["host"] = m["host"]
@@ -137,6 +188,37 @@ def details_from_raw(log_format: str, raw: str) -> dict:
         if m:
             return describe_access(m.groupdict())
     return {"kind": "unknown"}
+
+
+# Web logs name no host in their lines. These file names say nothing about the server either,
+# so the folder name is used instead (e.g. web01/access.log -> web01).
+GENERIC_LOG_NAMES = {"access", "access_log", "ssl_access", "ssl_access_log", "auth", "secure",
+                     "syslog", "messages", "other_vhosts_access"}
+HOST_NOTE = "host name set by analyst: "      # source note written when the analyst names a web log's host
+
+
+def host_for(source_file: str, details: dict, analyst_hosts: dict = None):
+    """
+    The server an event happened on. Syslog lines carry it; for web logs it is the host the
+    analyst gave at upload, else guessed from the file or folder name. None if it cannot be told
+    (e.g. a dashboard upload simply called 'access.log').
+    """
+    if details.get("host"):
+        return details["host"]
+    if analyst_hosts and analyst_hosts.get(source_file):
+        return analyst_hosts[source_file]
+    folder, _, name = source_file.rpartition("/")
+    stem = re.sub(r"\.(log|txt)$", "", normalize.strip_rotation(name), flags=re.I)   # access.log.1 -> access
+    if stem.lower() in GENERIC_LOG_NAMES:
+        folder = folder.rsplit("/", 1)[-1]
+        return None if not folder or folder.startswith("upload_") else folder
+    return re.sub(r"[_.\-]?(ssl_)?access(_log)?$", "", stem, flags=re.I) or None
+
+
+def analyst_hosts(source_notes: dict) -> dict:
+    """{source_file: host} from the 'host name set by analyst' notes stored with each source."""
+    return {src: note[len(HOST_NOTE):] for src, notes in source_notes.items()
+            for note in notes if note.startswith(HOST_NOTE)}
 
 
 # ---------------------------------------------------------------------------
@@ -151,16 +233,16 @@ def parse_line(line: str, source_file: str, settings: dict, notes: set):
     m = ACCESS_RE.match(line)
     if m:
         g = m.groupdict()
-        utc = normalize.offset_to_utc(g["time"])
+        try:
+            utc = normalize.offset_to_utc(g["time"])
+        except (ValueError, KeyError) as exc:        # e.g. '32/Oct' or an unknown month name
+            return None, f"invalid date/time: {exc}"
         d = describe_access(g)
         user = None if g["user"] == "-" else g["user"]
         fmt, ip = ACCESS, g["ip"]
         notes.add("access.log times carry their own UTC offset; used as written")
-    else:
-        m = SYSLOG_RE.match(line)
-        if not m:
-            return None, _gap_reason(line)
-        g = m.groupdict()
+    elif SYSLOG_RE.match(line):
+        g = SYSLOG_RE.match(line).groupdict()
         try:
             utc, year_notes = normalize.syslog_to_utc(
                 g["month"], int(g["day"]), g["time"], settings["timezone"], settings.get("year"))
@@ -172,6 +254,20 @@ def parse_line(line: str, source_file: str, settings: dict, notes: set):
         notes.add(f"no time zone in log; assumed {settings['timezone']} (DST-aware via zoneinfo)")
         d = describe_auth(g["program"], g["message"])
         fmt, ip, user = AUTH, d["ip"], d["user"]
+    elif ISO_SYSLOG_RE.match(line):
+        g = ISO_SYSLOG_RE.match(line).groupdict()
+        try:
+            utc, had_offset = normalize.iso_to_utc(g["ts"], settings["timezone"])
+        except ValueError as exc:                     # e.g. '2026-02-30T...' or '+25:00'
+            return None, f"invalid date/time: {exc}"
+        if had_offset:
+            notes.add("ISO-8601 syslog times carry their own UTC offset; used as written")
+        else:
+            notes.add(f"ISO-8601 syslog time without offset; assumed {settings['timezone']} (DST-aware)")
+        d = describe_auth(g["program"], g["message"])
+        fmt, ip, user = AUTH, d["ip"], d["user"]
+    else:
+        return None, _gap_reason(line)
 
     skew = settings.get("skew_seconds", 0) or 0
     if skew:
@@ -193,10 +289,12 @@ def parse_line(line: str, source_file: str, settings: dict, notes: set):
 
 def _gap_reason(line: str) -> str:
     """Give a helpful reason why a line could not be read."""
-    if re.match(r"^\d{4}-\d{2}-\d{2}T", line):
-        return "ISO-8601 / RFC 5424 style timestamp (not classic syslog)"
     if re.match(r"^<\d+>\d? ", line):
         return "RFC 5424 syslog with priority header"
+    if re.match(r"^\s*\{.*\}\s*$", line):
+        return "JSON record (e.g. journald / cloud export), not a text log line"
+    if re.match(r"^\d{4}-\d{2}-\d{2}T", line):
+        return "ISO-8601 timestamp but not a '<host> <program>: <message>' syslog line"
     if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} W3SVC", line):
         return "IIS W3C extended log format"
     if re.match(r"^[A-Z][a-z]{2}\s+\d{1,2}\s", line):
@@ -206,22 +304,49 @@ def _gap_reason(line: str) -> str:
     return "unrecognised format"
 
 
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+def is_gzip(path) -> bool:
+    """True for a gzip file (e.g. a rotated auth.log.2.gz), whatever it is called."""
+    with open(path, "rb") as f:
+        return f.read(2) == GZIP_MAGIC
+
+
+def open_log(path):
+    """Open a log read-only as text, decompressing gzip on the fly.
+    errors="replace" means unreadable bytes become '?' instead of crashing."""
+    if is_gzip(path):
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    return open(path, "r", encoding="utf-8", errors="replace")
+
+
 def parse_file(path, source_file: str, settings: dict):
     """
-    Parse every line of a file.
+    Parse every line of a file (plain or gzip-compressed).
     Returns (events, gaps, notes). The file is opened read-only and never changed.
     """
     events, gaps, notes = [], [], set()
-    # errors="replace" means unreadable bytes become '?' instead of crashing.
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line_no, raw in enumerate(f, start=1):
-            line = raw.rstrip("\r\n")
-            if not line.strip():
-                continue                               # blank lines are not evidence
-            event, reason = parse_line(line, source_file, settings, notes)
-            if event:
-                events.append(event)
-            else:
-                gaps.append({"source_file": source_file, "line_number": line_no,
-                             "reason": reason, "raw_line": line})
+    compressed = is_gzip(path)
+    line_no = 0
+    with open_log(path) as f:
+        try:
+            for line_no, raw in enumerate(f, start=1):
+                line = raw.rstrip("\r\n")
+                if not line.strip():
+                    continue                           # blank lines are not evidence
+                event, reason = parse_line(line, source_file, settings, notes)
+                if event:
+                    events.append(event)
+                else:
+                    gaps.append({"source_file": source_file, "line_number": line_no,
+                                 "reason": reason, "raw_line": line})
+        except (OSError, EOFError, zlib.error) as exc:  # a damaged or cut-off .gz file
+            gaps.append({"source_file": source_file, "line_number": line_no + 1,
+                         "reason": f"compressed file is damaged or cut off ({type(exc).__name__}); "
+                                   f"nothing after line {line_no} could be read",
+                         "raw_line": ""})
+    if compressed:
+        notes.add("gzip-compressed (rotated) log, read through decompression; "
+                  "its SHA-256 covers the .gz file exactly as collected")
     return events, gaps, sorted(notes)

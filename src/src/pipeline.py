@@ -18,6 +18,11 @@ from src import database, detect, evidence, normalize, parsers
 LOG_SUFFIXES = {".log", ".txt", ""}     # files we treat as logs when given a folder
 
 
+def is_log_name(name: str) -> bool:
+    """auth.log, auth.log.1 and auth.log.2.gz (logrotate's names) all count; notes.tar.gz does not."""
+    return Path(normalize.strip_rotation(name)).suffix.lower() in LOG_SUFFIXES
+
+
 def find_log_files(paths) -> list[Path]:
     """Expand files and folders into a sorted list of log files."""
     files = []
@@ -25,7 +30,7 @@ def find_log_files(paths) -> list[Path]:
         p = Path(p)
         if p.is_dir():
             files += [f for f in sorted(p.rglob("*"))
-                      if f.is_file() and f.suffix.lower() in LOG_SUFFIXES]
+                      if f.is_file() and is_log_name(f.name)]
         elif p.is_file():
             files.append(p)
         else:
@@ -91,11 +96,13 @@ def delete_session() -> dict:
     return {"evidence_removed": len(removed)}
 
 
-def ingest(paths, verbose=True, overrides=None, progress=None) -> dict:
+def ingest(paths, verbose=True, overrides=None, progress=None, per_file=None) -> dict:
     """
     Run the whole pipeline on files/folders. Returns a small summary dict.
-    overrides - optional {"timezone": ..., "skew_seconds": ...} applied to every file
-                (used by the dashboard's drag-and-drop upload).
+    overrides - optional {"timezone": ..., "skew_seconds": ...} applied to every file.
+    per_file  - optional {path: {"timezone": ..., "skew_seconds": ..., "host": ...}} for single files;
+                wins over `overrides`. Used by the dashboard upload, where every dropped file can
+                come from a different server (own time zone, own clock error, own host name).
     progress  - optional callback(stage, label, fraction 0..1) so the dashboard can show a loading
                 bar. Time spent inside it is NOT counted in the measured triage time.
     """
@@ -112,6 +119,7 @@ def ingest(paths, verbose=True, overrides=None, progress=None) -> dict:
 
     files = find_log_files(paths)
     conn = database.connect()
+    per_file = {Path(p).resolve(): dict(s) for p, s in (per_file or {}).items()}
 
     for i, path in enumerate(files):
         share = 0.8 / max(len(files), 1)          # files take 0-80% of the bar, analysis the rest
@@ -120,15 +128,19 @@ def ingest(paths, verbose=True, overrides=None, progress=None) -> dict:
         entry = evidence.collect(path)
         report("parse", f"Parsing {path.name} and converting every timestamp to UTC", i * share + share / 2)
         settings = normalize.settings_for(path)
-        if overrides:
-            settings.update(overrides)
+        chosen = {**(overrides or {}), **per_file.get(Path(path).resolve(), {})}
+        host = (chosen.pop("host", None) or "").strip()
+        if chosen:
+            settings.update(chosen)
             settings["matched_key"] = "set by analyst at upload"
         source = entry["source_label"]
 
         # 2. Examination: parse each line and convert its time to UTC.
         events, gaps, notes = parsers.parse_file(evidence.evidence_path(entry), source, settings)
-        if overrides:
+        if chosen:
             notes.append("time zone and clock skew chosen by the analyst at upload")
+        if host:
+            notes.append(parsers.HOST_NOTE + host)
         elif settings["matched_key"] is None:
             notes.append(f"source not listed in config.SOURCE_SETTINGS; used defaults "
                          f"(time zone {settings['timezone']}, no skew)")
@@ -137,7 +149,7 @@ def ingest(paths, verbose=True, overrides=None, progress=None) -> dict:
             f"{len(events):3d} events, {len(gaps)} gaps")
 
     # 3. Analysis: run the detection rules over the whole timeline.
-    report("detect", "Running 8 detection rules and mapping MITRE ATT&CK", 0.85)
+    report("detect", "Running 9 detection rules and mapping MITRE ATT&CK", 0.85)
     detections = detect.run_detections(conn)
     write_gaps_file(conn)
     if config.AI_SUMMARY_PATH.exists():

@@ -43,7 +43,32 @@ SSH_TIME = re.compile(r"^(\w{3})\s+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) ")
 SSH_FAILED = re.compile(r"Failed password for (?:invalid user )?\S+ from (\S+)")
 SSH_ACCEPTED = re.compile(r"Accepted \S+ for \S+ from \S+")
 WEB_LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "\S+ (\S+)[^"]*" (\d{3}) ')
-ATTACK_WORDS = re.compile(r"union\s+select|\.\./|/etc/passwd|php://|cmd=|exec=|shell\.php|'\s*or\s*'", re.I)
+LAST_QUOTED = re.compile(r'"([^"]*)"\s*$')                     # the User-Agent, if the line has one
+_SCRIPTS = r"php\d?|phtml|jspx?|aspx?|ashx|cgi|pl"
+_SHELL_CMDS = r"cat|ls|id|whoami|uname|wget|curl|nc|ncat|bash|sh|ping|rm|chmod|python3?|perl"
+ATTACK_WORDS = re.compile(
+    # web shells
+    rf"\.(?:{_SCRIPTS})\?(?:[^#]*&)?(?:cmd|exec|execute|command)="
+    rf"|(?:^|/|\W)(?:shell|c99|r57|wso|b374k|webshell)\.(?:{_SCRIPTS})"
+    rf"|/(?:uploads?|static|img|images|files|media|tmp)/[^?]*\.(?:{_SCRIPTS})\b"
+    # Log4Shell, SQL injection, traversal / file inclusion
+    r"|\$\{[^}]{0,40}(?:jndi\s*:|\$\{|lower:|upper:|::-)"
+    r"|union(?:\s|/\*.*?\*/)+(?:all(?:\s|/\*.*?\*/)+)?select|'\s*or\s*'|'\s*or\s+\d+\s*=\s*\d+"
+    r"|\bsleep\s*\(|\bbenchmark\s*\(|\bwaitfor\s+delay\b|;\s*drop\s|information_schema"
+    r"|\.\.[/\\]|/etc/(?:passwd|shadow)\b|php://|file://|/proc/self/"
+    # command injection, XSS
+    rf"|(?:;|\||&&|`)\s*(?:{_SHELL_CMDS})\b|\$\([^)]*\)"
+    r"|<\s*script|javascript\s*:|<[^>]*\bon(?:error|load|mouseover|focus)\s*=|document\.cookie", re.I)
+LOG4SHELL = re.compile(r"\$\{[^}]{0,40}(?:jndi\s*:|\$\{|lower:|upper:|::-)", re.I)
+
+
+def _fully_decoded(text: str) -> str:
+    """URL-decode until nothing changes (at most 3 times), so double-encoded payloads count too."""
+    for _ in range(3):
+        if unquote_plus(text) == text:
+            break
+        text = unquote_plus(text)
+    return text
 MONTH = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
                                      "Oct", "Nov", "Dec"], 1)}
 
@@ -93,16 +118,21 @@ def independent_web(lines: list) -> dict:
             continue
         ip, when, path, status = m.groups()
         clients.add(ip)
-        if ATTACK_WORDS.search(unquote_plus(path)):
+        agent = LAST_QUOTED.search(line)
+        if ATTACK_WORDS.search(_fully_decoded(path)) or \
+                (agent and LOG4SHELL.search(_fully_decoded(agent.group(1)))):
             attacks += 1
         if status == "404":
             count_404 += 1
             t = datetime.strptime(when, "%d/%b/%Y:%H:%M:%S %z").timestamp()
             not_found[ip].append((t, path))
-    distinct = lambda run: len({p for _, p in run}) >= config.SCAN_MIN_DISTINCT_PATHS
+    n, window = config.SCAN_MIN_404S, config.SCAN_WINDOW_SECONDS
+    # A scan: >= 8 different paths in the run, and 10 of its 404s inside 5 minutes.
+    scan = lambda run: (len({p for _, p in run}) >= config.SCAN_MIN_DISTINCT_PATHS
+                        and any(run[i + n - 1][0] - run[i][0] <= window for i in range(len(run) - n + 1)))
     return {
         "count_404": count_404, "attack_requests": attacks, "clients": len(clients),
-        "scanner_ips": _bursts(not_found, config.SCAN_WINDOW_SECONDS, config.SCAN_MIN_404S, distinct),
+        "scanner_ips": _bursts(not_found, config.SCAN_WINDOW_SECONDS, config.SCAN_MIN_404S, scan),
         # What a naive "10 x 404" rule would report on this real traffic (shows why R3 was tuned).
         "naive_scan_ips": _bursts(not_found, config.SCAN_WINDOW_SECONDS, config.SCAN_MIN_404S),
     }
@@ -171,7 +201,7 @@ def run() -> dict:
                     _check("HTTP 404 responses counted", ind["count_404"],
                            sum(1 for e in events if e["event_summary"].startswith("HTTP 404 "))),
                     _check("Scanner IPs match an independent count", sorted(ind["scanner_ips"]), sorted(tool_scan)),
-                    _check("Attack payloads (SQLi / traversal / web shell) match an independent search",
+                    _check("Attack payloads (web shell / Log4Shell / SQLi / traversal / cmd injection / XSS) match an independent search",
                            ind["attack_requests"], tool_attacks),
                 ]
                 top_404 = Counter(e["event_summary"].split(" ")[3] for e in events
