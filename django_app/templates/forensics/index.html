@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ARIXA Forensic Timeline | Incident Console</title>
   {% load static %}
-  <link rel="stylesheet" href="{% static 'css/styles.css' %}">
+  <link rel="stylesheet" href="{% static 'css/styles.css' %}?v={{ asset_v }}">
   <!-- Offline Libraries for Charting, Graphviz, and Interactive Canvas -->
-  <script src="{% static 'js/chart.min.js' %}"></script>
+  <script src="{% static 'js/chart.min.js' %}?v={{ asset_v }}"></script>
   <script src="{% static 'js/vis-network.min.js' %}"></script>
-  <script src="{% static 'js/viz.js' %}"></script>
-  <script src="{% static 'js/full.render.js' %}"></script>
+  <script src="{% static 'js/viz.js' %}?v={{ asset_v }}"></script>
+  <script src="{% static 'js/full.render.js' %}?v={{ asset_v }}"></script>
 </head>
 <body>
 
@@ -1231,7 +1231,8 @@
   </div>
 </div>
 
-<script src="{% static 'js/app.js' %}"></script>
+<script>window.ARIXA_ASSET_V = "{{ asset_v }}";</script>
+<script src="{% static 'js/app.js' %}?v={{ asset_v }}"></script>
 </body>
 </html>
 

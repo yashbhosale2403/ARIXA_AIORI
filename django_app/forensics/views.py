@@ -12,6 +12,8 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 from django.views.decorators.csrf import csrf_exempt
 
+from .context_processors import asset_version
+
 import config
 from src import (
     ai_helper,
@@ -1517,4 +1519,5 @@ def api_case_version(request):
     streaming = [s["source"] for s in live.status()["sources"]
                  if s.get("seconds_since_last") is not None and s["seconds_since_last"] < 30]
     return JsonResponse({"version": "|".join(str(p) for p in parts), "events": ev[0],
-                         "detections": det[0], "streaming": streaming})
+                         "detections": det[0], "streaming": streaming,
+                         "asset_v": asset_version()})

@@ -2167,6 +2167,14 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!v) return;
         lastStreaming = v.streaming || [];
         renderLiveChip();
+        // The dashboard's own code changed on the server since this page loaded: load it again,
+        // unless the analyst is picking files or an analysis is running.
+        const picked = document.getElementById("file-input");
+        if (v.asset_v && window.ARIXA_ASSET_V && v.asset_v !== window.ARIXA_ASSET_V &&
+            !analysisRunning() && !(picked && picked.files && picked.files.length)) {
+          window.location.reload();
+          return;
+        }
         if (caseVersion === null) { caseVersion = v.version; knownDetections = v.detections; return; }
         if (v.version === caseVersion || livePaused || analysisRunning()) return;
         if (!hasCase) {                              // empty start page: open the dashboard once data exists

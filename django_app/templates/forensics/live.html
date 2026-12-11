@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ARIXA | Live Lab</title>
   {% load static %}
-  <link rel="stylesheet" href="{% static 'css/styles.css' %}">
-  <link rel="stylesheet" href="{% static 'css/live.css' %}">
+  <link rel="stylesheet" href="{% static 'css/styles.css' %}?v={{ asset_v }}">
+  <link rel="stylesheet" href="{% static 'css/live.css' %}?v={{ asset_v }}">
   <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("arixa_theme") || "dark");</script>
 </head>
 <body class="live-page">
@@ -112,6 +112,6 @@
 </main>
 
 <div id="tip" class="lane-tip" role="tooltip" style="display:none"></div>
-<script src="{% static 'js/live.js' %}"></script>
+<script src="{% static 'js/live.js' %}?v={{ asset_v }}"></script>
 </body>
 </html>
