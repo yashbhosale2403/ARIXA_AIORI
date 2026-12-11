@@ -16,13 +16,16 @@ import config
 from src import (
     ai_helper,
     attack_map,
+    clockcheck,
     database,
     detect,
     evidence,
+    exports,
     normalize,
     parsers,
     pipeline,
     report,
+    seal,
     validate,
 )
 
@@ -103,6 +106,14 @@ GRAPH_PALETTE = {
     "border": "#334155",
     "text": "#94A3B8",
 }
+
+
+def _clock_findings(conn) -> list:
+    """Clock check: each source's clock error as the logs themselves show it (src/clockcheck.py)."""
+    try:
+        return clockcheck.check(conn, pipeline.load_source_settings())
+    except Exception:
+        return []
 
 
 def _get_case_context(conn, request=None):
@@ -214,6 +225,8 @@ def _get_case_context(conn, request=None):
         "source_notes": source_notes,
         "scorecard": scorecard,
         "clock_views": clock_views,
+        "clock_findings": _clock_findings(conn) if stats.get("events", 0) else [],
+        "signing_key": seal.key_info(),
         "timing_info": timing_info,
         "utc_now": evidence.now_utc_iso(),
         "has_data": stats.get("events", 0) > 0,
@@ -1191,6 +1204,18 @@ def export_report(request, fmt):
         response["Content-Disposition"] = f'attachment; filename="detections_{stamp}.json"'
         return response
 
+    elif fmt in exports.FILES:
+        # Timesketch JSONL, plaso l2t_csv and the STIX 2.1 IOC bundle (src/exports.py)
+        name = exports.FILES[fmt]
+        data = exports.build_all(conn)[name]
+        conn.close()
+        kind = {"timesketch": "application/x-ndjson", "l2t": "text/csv; charset=utf-8",
+                "stix": "application/json"}[fmt]
+        stem, ext = name.rsplit(".", 1)
+        response = HttpResponse(data, content_type=kind)
+        response["Content-Disposition"] = f'attachment; filename="{stem}_{stamp}.{ext}"'
+        return response
+
     elif fmt == "zip":
         zip_bytes = report.build_case_bundle(conn)
         conn.close()
@@ -1274,3 +1299,55 @@ def api_ai_gap(request):
         return JsonResponse({"suggestions": suggestions})
     except Exception as exc:
         return JsonResponse({"error": f"AI gap suggestion failed: {exc}"}, status=200)
+
+
+@csrf_exempt
+@analyst_required
+def api_clock_apply(request):
+    """
+    Apply the clock check's suggested skew to one source. The suggestion is worked out again
+    here (never taken from the browser); the evidence copy is re-read and the change is logged.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    try:
+        source = json.loads(request.body or b"{}").get("source", "")
+    except ValueError:
+        return JsonResponse({"error": "Bad request"}, status=400)
+    conn = database.connect()
+    try:
+        finding = next((f for f in _clock_findings(conn) if f["source"] == source), None)
+    finally:
+        conn.close()
+    if finding is None:
+        return JsonResponse({"error": f"No clock finding for {source}"}, status=404)
+    if finding["status"] == "consistent":
+        return JsonResponse({"success": True, "unchanged": True, "source": source})
+    how = ("clock-sync line" if finding["kind"] == "sync"
+           else "records shared with " + finding.get("reference", "?"))
+    try:
+        r = pipeline.reparse_source(source, finding["suggested_skew"], f"clock check: {how}")
+    except (KeyError, ValueError) as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    return JsonResponse({"success": True, **r})
+
+
+MAX_CASE_ZIP = 500 * 1024 * 1024
+
+
+@csrf_exempt
+@analyst_required
+def api_verify_bundle(request):
+    """Check an uploaded case ZIP offline: files vs seal, evidence vs manifest, custody, signature."""
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    upload = request.FILES.get("case_zip")
+    if upload is None:
+        return JsonResponse({"error": "Choose a case ZIP first"}, status=400)
+    if upload.size > MAX_CASE_ZIP:
+        return JsonResponse({"error": "That file is larger than 500 MB"}, status=400)
+    trusted = (request.POST.get("fingerprint") or "").strip() or None
+    result = seal.verify_bundle(upload.read(), trusted_fingerprint=trusted)
+    sealed = result.get("seal") or {}
+    return JsonResponse({"ok": result["ok"], "name": upload.name, "checks": result["checks"],
+                         "signed_by": (sealed.get("public_key") or {}).get("fingerprint")})

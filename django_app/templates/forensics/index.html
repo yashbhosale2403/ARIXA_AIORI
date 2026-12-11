@@ -65,7 +65,8 @@
             Drag &amp; drop log files here or click to browse
           </div>
           <div style="font-size:0.72rem;color:var(--muted);margin-top:3px">
-            Supports Linux auth.log, Apache/Nginx access.log, syslog, .log, .txt
+            Linux auth.log and Apache/Nginx access.log (also rotated .1 / .gz files).
+            Extras: journald JSON and Windows Event Log (.evtx, XML or JSON export)
           </div>
           <input type="file" id="file-input" name="files" multiple style="display:none">
         </div>
@@ -778,6 +779,23 @@
           </tbody>
         </table>
       </div>
+
+      <div class="card" style="margin-top:14px" id="bundle-check">
+        <div style="font-size:1rem;font-weight:700">&#128271; Check a case ZIP</div>
+        <div style="font-size:0.8rem;color:var(--muted);margin:4px 0 10px;line-height:1.5">
+          Every exported case carries a seal: the SHA-256 of each file, signed with this installation's Ed25519 key.
+          Choose a case ZIP to check that nothing in it changed since export. The check runs on this server; nothing is sent anywhere else.
+          {% if signing_key %}This installation's key: <code>{{ signing_key.fingerprint }}</code>{% endif %}
+        </div>
+        <form id="bundle-check-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="file" name="case_zip" accept=".zip" required aria-label="Case ZIP" style="flex:2;min-width:220px">
+          <input type="text" name="fingerprint" placeholder="Trusted key fingerprint (optional)" aria-label="Trusted key fingerprint"
+                 title="The fingerprint the analyst gave you. Leave empty to only check the signature against the key inside the ZIP."
+                 style="flex:1;min-width:200px;padding:7px 10px;border-radius:6px;border:1px solid var(--border, #334155);background:transparent;color:inherit">
+          <button type="submit" class="btn btn-primary" id="bundle-check-btn">Check ZIP</button>
+        </form>
+        <div id="bundle-check-result" style="margin-top:10px" aria-live="polite"></div>
+      </div>
     </div>
 
     <!-- =========================================================================
@@ -895,6 +913,36 @@
          TAB: PARSING GAPS
          ========================================================================= -->
     <div id="tab-gaps" class="tab-pane" style="display:none">
+      <div class="card" style="margin-bottom:14px" id="clock-check">
+        <div style="font-size:1rem;font-weight:700">&#128336; Clock check</div>
+        <div style="font-size:0.8rem;color:var(--muted);margin:4px 0 10px;line-height:1.5">
+          Each server's clock, checked against the logs themselves: clock-sync lines the server wrote (chronyd, ntpd, ntpdate,
+          Windows time changes) and records that appear in two sources. Nothing changes until you press Apply: then the read-only
+          evidence copy is re-read with the new skew, every rule runs again, and the change is written to the chain of custody.
+        </div>
+        {% for f in clock_findings %}
+          <div style="border:1px solid var(--border, #334155);border-left:4px solid {% if f.status == 'consistent' %}var(--ok-fg){% else %}var(--s-warn){% endif %};border-radius:8px;padding:10px 12px;margin-top:8px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+            <div style="flex:1;min-width:260px">
+              <div style="font-weight:600">
+                {% if f.status == 'consistent' %}&#10004;{% else %}&#9888;&#65039;{% endif %}
+                {{ f.source }}: skew now <b>{{ f.applied_skew|stringformat:"+d" }} s</b>, the logs say <b>{{ f.suggested_skew|stringformat:"+d" }} s</b>
+                <span style="color:var(--muted);font-weight:400">({% if f.kind == 'sync' %}clock-sync line{% else %}{{ f.matches }} records shared with {{ f.reference }}{% endif %}, {{ f.confidence }} confidence)</span>
+              </div>
+              <div style="font-size:0.78rem;color:var(--muted);margin-top:3px">{{ f.explain }}</div>
+              {% for line in f.evidence|slice:":2" %}
+                <div style="font-family:Consolas,monospace;font-size:0.72rem;color:var(--muted);word-break:break-all;margin-top:3px">{{ line|truncatechars:240 }}</div>
+              {% endfor %}
+            </div>
+            {% if f.status == 'consistent' %}
+              <span style="color:var(--ok-fg);font-weight:700">Consistent</span>
+            {% else %}
+              <button class="btn btn-primary clock-apply" data-source="{{ f.source }}">Apply {{ f.suggested_skew|stringformat:"+d" }} s</button>
+            {% endif %}
+          </div>
+        {% empty %}
+          <div class="note">No clock evidence in these logs (no clock-sync lines and no records shared between sources), so the skew set at upload is used as it is.</div>
+        {% endfor %}
+      </div>
       <div class="note">
         {{ gaps|length }} line(s) did not match standard syslog or web combined format. They are preserved here and in <code>output/parsing_gaps.jsonl</code> instead of being silently dropped.
       </div>
@@ -1038,6 +1086,22 @@
       <a href="/export/json/" class="btn btn-secondary" style="text-align:left;justify-content:flex-start">
         &#128187; Detections (.json) &mdash; Raw MITRE ATT&amp;CK Detections
       </a>
+      <div style="font-size:0.72rem;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-top:6px">For other forensic tools</div>
+      <a href="/export/timesketch/" class="btn btn-secondary" style="text-align:left;justify-content:flex-start">
+        &#128336; Timesketch (.jsonl) &mdash; import straight into a Timesketch sketch
+      </a>
+      <a href="/export/l2t/" class="btn btn-secondary" style="text-align:left;justify-content:flex-start">
+        &#128203; Super-timeline (l2t .csv) &mdash; plaso / log2timeline format for Timeline Explorer
+      </a>
+      <a href="/export/stix/" class="btn btn-secondary" style="text-align:left;justify-content:flex-start">
+        &#127919; Threat intel (STIX 2.1 .json) &mdash; attacker IPs and ATT&amp;CK techniques for a TIP / SIEM
+      </a>
+      <div style="font-size:0.75rem;color:var(--muted);line-height:1.45">
+        The case bundle is sealed: every file's SHA-256 is signed with this installation's Ed25519 key
+        {% if signing_key %}(<code>{{ signing_key.fingerprint }}</code>){% endif %}.
+        Check it offline on the Evidence tab or with <code>python run.py verify-bundle &lt;zip&gt;</code>.
+        The seal shows the export was not changed; it is not a forensic certification.
+      </div>
     </div>
 
     <button class="btn btn-secondary modal-cancel" style="margin-top:16px;width:100%">Close</button>

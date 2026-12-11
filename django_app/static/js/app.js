@@ -1411,6 +1411,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   // Live Evidence Tamper Detection, Verification, and Instant Restoration
   // =========================================================================
+  window.showForensicToast = showForensicToast;   // used by the clock check and ZIP check below
   function showForensicToast(msg, type = "info") {
     let container = document.getElementById("forensic-toast-container");
     if (!container) {
@@ -2108,3 +2109,69 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+
+// ---------------------------------------------------------------------------
+// Clock check (Parsing Gaps tab) and sealed case ZIP check (Evidence tab)
+// ---------------------------------------------------------------------------
+document.addEventListener("DOMContentLoaded", () => {
+  document.querySelectorAll(".clock-apply").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const source = btn.dataset.source;
+      btn.disabled = true;
+      btn.textContent = "Re-reading evidence...";
+      fetch("/api/clock-apply/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source }),
+      })
+        .then(r => r.json())
+        .then(data => {
+          if (data.error) throw new Error(data.error);
+          const msg = data.unchanged ? `${source}: already consistent.`
+            : `${data.source}: skew ${data.old_skew >= 0 ? "+" : ""}${data.old_skew} s -> ${data.new_skew >= 0 ? "+" : ""}${data.new_skew} s. ${data.detections} alerts now.`;
+          showForensicToast(msg, "success");
+          setTimeout(() => window.location.reload(), 900);
+        })
+        .catch(err => {
+          btn.disabled = false;
+          btn.textContent = "Apply";
+          showForensicToast("Clock check: " + err.message, "danger");
+        });
+    });
+  });
+
+  const form = document.getElementById("bundle-check-form");
+  if (form) {
+    form.addEventListener("submit", ev => {
+      ev.preventDefault();
+      const out = document.getElementById("bundle-check-result");
+      const btn = document.getElementById("bundle-check-btn");
+      btn.disabled = true;
+      btn.textContent = "Checking...";
+      out.innerHTML = "";
+      fetch("/api/verify-bundle/", { method: "POST", body: new FormData(form) })
+        .then(r => r.json())
+        .then(data => {
+          if (data.error) throw new Error(data.error);
+          const color = { true: "var(--ok-fg)", false: "var(--bad-fg)", null: "var(--muted)" };
+          const label = { true: "PASS", false: "FAIL", null: "N/A" };
+          const head = data.ok
+            ? `<div class="note" style="border-left-color:var(--ok-fg)"><b style="color:var(--ok-fg)">&#10004; ${escapeHtml(data.name)}: intact.</b> Every check below passed or does not apply.</div>`
+            : `<div class="note" style="border-left-color:var(--bad-fg)"><b style="color:var(--bad-fg)">&#10008; ${escapeHtml(data.name)}: FAILED.</b> Something in this case changed after it was exported, or it was not sealed by ARIXA.</div>`;
+          out.innerHTML = head + data.checks.map(c =>
+            `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid rgba(148,163,184,.15);font-size:0.8rem">
+               <b style="width:44px;color:${color[c.ok]}">${label[c.ok]}</b>
+               <span style="width:190px;font-weight:600">${escapeHtml(c.name)}</span>
+               <span style="flex:1;color:var(--muted);word-break:break-word">${escapeHtml(c.detail)}</span>
+             </div>`).join("");
+        })
+        .catch(err => {
+          out.innerHTML = `<div class="note" style="border-left-color:var(--bad-fg)">${escapeHtml(err.message)}</div>`;
+        })
+        .finally(() => {
+          btn.disabled = false;
+          btn.textContent = "Check ZIP";
+        });
+    });
+  }
+});
