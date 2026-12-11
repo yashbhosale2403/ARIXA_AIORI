@@ -15,13 +15,15 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
 import config
-from src import ai_helper, attack_map, database, evidence, normalize, pipeline, report, validate
+from src import (ai_helper, attack_map, clockcheck, database, evidence, exports, normalize, pipeline,
+                 report, seal, validate)
 
 st.set_page_config(page_title="ARIXA Forensic Timeline | Incident Console",
                    page_icon=":material/shield:", layout="wide")
@@ -286,6 +288,11 @@ elif all(c["status"] == "OK" for c in checks):
 else:
     bad = sum(1 for c in checks if c["status"] != "OK")
     ev_chip = f'<span class="chip bad">&#9679; Integrity failure: {bad} file(s)</span>'
+custody_chain = evidence.verify_custody()
+if custody_chain["status"] == "BROKEN":
+    ev_chip += f'<span class="chip bad">&#9679; Custody log tampered (line {custody_chain["line"]})</span>'
+elif custody_chain["status"] == "OK":
+    ev_chip += '<span class="chip ok">&#9679; Custody chain intact</span>'
 ai_chip = ('<span class="chip ai">AI assist enabled</span>' if ai_on
            else '<span class="chip">AI assist off</span>')
 head_col, mode_col = st.columns([7, 1.3], vertical_alignment="center")
@@ -368,12 +375,28 @@ SESSION_KEYS = ("f_text", "f_ip", "f_user", "f_source", "f_sev", "f_flagged", "f
 @st.dialog("Export case", width="large")
 def export_dialog() -> None:
     db = database.connect()
-    with st.spinner("Packing the case..."):
-        bundle = report.build_case_bundle(db)
+    tsa_host = urlparse(seal.tsa_url()).netloc or seal.tsa_url()
+    want_stamp = st.checkbox(
+        f"Add a trusted time stamp (RFC 3161, from {tsa_host})", value=False, key="want_timestamp",
+        help="Off by default. When on, only the SHA-256 of the case seal (32 bytes) and a random number "
+             "are sent to the time-stamping authority: no log line, file name or finding leaves this "
+             "machine. The stamp proves the case existed in this exact form at that time.")
+    with st.spinner("Getting a time stamp..." if want_stamp else "Packing and signing the case..."):
+        case = report.seal_case(db, timestamp=want_stamp)
+    bundle, sealed = case["zip"], case["seal"]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%MZ")
     html_block('<div class="note">One ZIP with the incident report (Markdown + PDF), the full timeline, '
                'detections and parsing gaps as CSV, the evidence copies with their SHA-256 manifest, and '
-               'the chain-of-custody log. The export itself is recorded in the custody log.</div>')
+               'the chain-of-custody log. A signed seal lists the SHA-256 of every file, so any later '
+               'change shows up. The export itself is recorded in the custody log.</div>')
+    if sealed["signed_by"]:
+        st.caption(f"Signed with this installation's key, fingerprint `{sealed['signed_by']}`. "
+                   "Give this fingerprint to whoever receives the case.")
+    if sealed["timestamp"]:
+        st.caption(f"Time-stamped {sealed['timestamp']['gen_time']} by "
+                   f"{sealed['timestamp']['tsa'] or tsa_host}.")
+    for warning in sealed["warnings"]:
+        st.warning(warning, icon=":material/warning:")
     st.download_button(f"Download full case (.zip, {len(bundle) / 1024:.0f} KB)", bundle,
                        file_name=f"forensic_case_{stamp}.zip", mime="application/zip",
                        icon=":material/folder_zip:", type="primary", width="stretch", on_click="ignore")
@@ -384,6 +407,19 @@ def export_dialog() -> None:
     c2.download_button("Detections only (.json)", json.dumps(database.get_detections(db), indent=2),
                        file_name=f"detections_{stamp}.json", icon=":material/data_object:",
                        width="stretch", on_click="ignore")
+    st.caption("For other tools (also inside the ZIP, under exports/):")
+    files = exports.build_all(db)
+    c1, c2, c3 = st.columns(3)
+    for col, (key, label, mime, icon) in zip((c1, c2, c3), (
+            ("timesketch", "Timesketch", "application/x-ndjson", ":material/timeline:"),
+            ("l2t", "plaso l2t CSV", "text/csv", ":material/table_view:"),
+            ("stix", "STIX 2.1 IOCs", "application/json", ":material/shield:"))):
+        name = exports.FILES[key]
+        col.download_button(label, files[name], file_name=name, mime=mime, icon=icon, width="stretch",
+                            on_click="ignore", help={"timesketch": "JSONL for Timesketch's importer",
+                                                     "l2t": "log2timeline / plaso l2t_csv: opens in Timeline Explorer",
+                                                     "stix": "Attacker IPs and ATT&CK techniques for a threat-intel "
+                                                             "platform (MISP, OpenCTI)"}[key])
     db.close()
 
 
@@ -416,16 +452,43 @@ with st.sidebar:
     dropped = st.file_uploader(
         ":material/upload: Drop auth.log / access.log files here", accept_multiple_files=True,
         key=f"uploader_{st.session_state.upload_round}",
-        help="Linux auth.log or Nginx/Apache access.log. Each file is hashed, copied read-only "
-             "into evidence/ and recorded in the chain of custody.")
+        help="Linux auth.log or Nginx/Apache access.log, including rotated copies such as "
+             "auth.log.1 or auth.log.2.gz. Also accepted: journald JSON (journalctl -o json) and "
+             "Windows Security events (.evtx, or XML/JSON exports). Each file is hashed, copied "
+             "read-only into evidence/ and recorded in the chain of custody.")
     if dropped:
-        u1, u2 = st.columns([1.7, 1])
-        upload_tz = u1.selectbox("Time zone", TIMEZONES, index=TIMEZONES.index(config.DEFAULT_TIMEZONE),
-                                 help="Used for auth.log lines, which carry no time zone. "
-                                      "access.log lines include their own offset.")
-        upload_skew = u2.number_input("Skew (s)", value=0, step=30,
-                                      help="Seconds ADDED to every time. A clock 3 minutes slow needs 180.")
-        if st.button(f"Analyse {len(dropped)} file(s)", icon=":material/rocket_launch:",
+        # One row per file: every file can come from a different server with its own
+        # time zone, its own clock error and its own name.
+        names = list(dict.fromkeys(Path(uf.name).name for uf in dropped))   # same file dropped twice -> once
+        # A clock-sync line inside a file (chronyd, ntpd, a Windows time change) gives its skew.
+        synced = {}
+        for uf in dropped:
+            hit = clockcheck.scan_bytes(uf.getvalue())
+            if hit and Path(uf.name).name not in synced:
+                synced[Path(uf.name).name] = hit
+        st.caption("Settings per file. Time zone is used for syslog lines without an offset "
+                   "(access.log lines carry their own). Skew = seconds ADDED to every time: a clock "
+                   "3 minutes slow needs 180. Host names a web log's server (auth.log lines name it).")
+        for name, hit in synced.items():
+            st.caption(f":material/schedule: **{name}**: skew pre-filled with {hit['correction']:+.0f} s from its own "
+                       f"{hit['tool']} line: `{hit['line'][:110]}`")
+        plan = st.data_editor(
+            pd.DataFrame({"File": names, "Time zone": [config.DEFAULT_TIMEZONE] * len(names),
+                          "Skew (s)": [round(synced[n]["correction"]) if n in synced else 0 for n in names],
+                          "Host": [""] * len(names)}),
+            key=f"upload_plan_{st.session_state.upload_round}", hide_index=True, width="stretch",
+            disabled=["File"], num_rows="fixed",
+            # Widths add up to the sidebar's ~256 px so all four columns show without scrolling.
+            column_config={
+                "File": st.column_config.TextColumn(width=72, help="Hover a cell to see the full name."),
+                "Time zone": st.column_config.SelectboxColumn(options=TIMEZONES, required=True, width=92),
+                "Skew (s)": st.column_config.NumberColumn("Skew", step=1, format="%d", required=True, width=44,
+                                                          help="Seconds ADDED to every time in this file."),
+                "Host": st.column_config.TextColumn(width=48, help="Optional. e.g. web01 for that server's access.log, "
+                                                         "so a login to web01 itself is not called lateral "
+                                                         "movement."),
+            })
+        if st.button(f"Analyse {len(names)} file(s)", icon=":material/rocket_launch:",
                      type="primary", width="stretch"):
             folder = config.UPLOADS_DIR / f"upload_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
             folder.mkdir(parents=True, exist_ok=True)
@@ -433,12 +496,16 @@ with st.sidebar:
             for uf in dropped:
                 target = folder / Path(uf.name).name          # keep only the file name, never a path
                 target.write_bytes(uf.getvalue())
-                if target not in saved:                       # same file dropped twice -> once
+                if target not in saved:
                     saved.append(target)
+            per_file = {folder / row["File"]: {
+                "timezone": row["Time zone"] if pd.notna(row["Time zone"]) else config.DEFAULT_TIMEZONE,
+                "skew_seconds": int(row["Skew (s)"]) if pd.notna(row["Skew (s)"]) else 0,
+                "host": str(row["Host"]).strip() if pd.notna(row["Host"]) else ""}
+                for _, row in plan.iterrows()}
             s = analyse_with_loading(
                 f"Analysing {len(saved)} log file{'s' if len(saved) != 1 else ''}", len(saved),
-                lambda progress: pipeline.ingest(saved, verbose=False, progress=progress,
-                                                 overrides={"timezone": upload_tz, "skew_seconds": int(upload_skew)}))
+                lambda progress: pipeline.ingest(saved, verbose=False, progress=progress, per_file=per_file))
             st.session_state.upload_round += 1
             st.session_state.pop("f_time", None)
             st.session_state.nav = "timeline"
@@ -614,14 +681,14 @@ NAV_ITEMS = [
     ("detections", "Detections", ":material/crisis_alert:", len(detections)),
     ("validation", "Validation", ":material/fact_check:", None),
     ("evidence", "Evidence", ":material/verified_user:", None),
-    ("gaps", "Gaps", ":material/rule:", stats["gaps"]),
+    ("gaps", "Clocks & gaps", ":material/schedule:", stats["gaps"]),
     ("ai", "AI Copilot", ":material/auto_awesome:", None),
 ]
 st.session_state.setdefault("nav", "overview")
 NAV = st.session_state.nav
 
 with st.container(key="navbar"):
-    nav_cols = st.columns([1, 1.05, 1.15, 1.1, 0.95, 0.85, 1.15], gap="small")
+    nav_cols = st.columns([1, 1.05, 1.15, 1.1, 0.95, 1.3, 1.15], gap="small")
     for col, (name, label, icon, count) in zip(nav_cols, NAV_ITEMS):
         col.button(label if count is None else f"{label} · {count}", icon=icon, key=f"nav_{name}",
                    type="primary" if NAV == name else "secondary", width="stretch",
@@ -757,7 +824,7 @@ KC_BG = {"CRITICAL": "rgba(239,68,68,.24)", "HIGH": "rgba(249,115,22,.22)", "WAR
          "INFO": "rgba(100,116,139,.18)"}
 GRAPH_PALETTE = {
     "attacker": "#B91C1C", "internal": "#B45309", "host": "#1D4ED8", "shell": "#7C3AED",
-    "account": "#0F766E", "privileged": "#BE185D", "sev": SEV_COLOR,
+    "account": "#0F766E", "privileged": "#BE185D", "impact": "#9F1239", "sev": SEV_COLOR,
     "border": "#334155" if MODE == "dark" else "#CBD5E1",
     "text": "#94A3B8" if MODE == "dark" else "#475569",
 }
@@ -799,12 +866,82 @@ def render_attack_graph(dets: list) -> None:
         st.graphviz_chart(dot, width="content")        # natural size: readable, not blown up
         legend = [("Attacker IP", "attacker"), ("Internal IP (pivot)", "internal"), ("Host", "host"),
                   ("Web shell", "shell"), ("Account", "account"), ("Privileged account", "privileged")]
+        if '"changes:' in dot:
+            legend.append(("System changes (Windows)", "impact"))
         html_block('<div class="chips" style="justify-content:center">' + "".join(
             f'<span class="chip"><span style="color:{GRAPH_PALETTE[k]}">&#9632;</span> {label}</span>'
             for label, k in legend) + '</div>')
 
 
+@st.cache_data(show_spinner=False, max_entries=4)
+def clock_findings(db_stamp, settings_stamp) -> list:
+    """Clock-check findings; recomputed only when the timeline or the per-source settings change."""
+    c = database.connect()
+    try:
+        return clockcheck.check(c, pipeline.load_source_settings())
+    finally:
+        c.close()
+
+
+def _stamp(path):
+    return path.stat().st_mtime_ns if path.exists() else 0
+
+
+CLOCK = clock_findings(_stamp(config.DB_PATH), _stamp(config.SOURCE_SETTINGS_PATH)) if stats["events"] else []
+
+
+def apply_skew(f: dict) -> None:
+    try:
+        r = pipeline.reparse_source(f["source"], f["suggested_skew"],
+                                    f"clock check: {'clock-sync line' if f['kind'] == 'sync' else 'records shared with ' + f.get('reference', '?')}")
+    except (KeyError, ValueError) as exc:
+        st.session_state["clock_error"] = str(exc)
+        return
+    clock_findings.clear()
+    st.session_state.pop("f_time", None)                  # the time range may have moved
+    st.toast(f"{r['source']}: skew {r['old_skew']:+d} s -> {r['new_skew']:+d} s. {r['detections']} alerts now.",
+             icon=":material/schedule:")
+
+
+def render_clock_check() -> None:
+    html_block('<div class="section">Clock check</div>'
+               '<div class="hint">Each server\'s clock, checked against the logs themselves: clock-sync lines the '
+               'server wrote (chronyd, ntpd, ntpdate, Windows time changes) and records that appear in two sources. '
+               'Nothing changes until you press Apply: then the read-only evidence copy is re-read with the new '
+               'skew, every rule runs again, and the change is written to the chain of custody.</div>')
+    if st.session_state.get("clock_error"):
+        st.error(st.session_state.pop("clock_error"))
+    if not CLOCK:
+        html_block('<div class="note">No clock evidence in these logs (no clock-sync lines and no records shared '
+                   'between sources), so the skew set at upload or in config.py is used as it is.</div>')
+        return
+    for i, f in enumerate(CLOCK):
+        ok = f["status"] == "consistent"
+        how = ("clock-sync line" if f["kind"] == "sync"
+               else f"{f['matches']} records shared with {f['reference']}")
+        with st.container(border=True):
+            c1, c2 = st.columns([5, 1.3], vertical_alignment="center")
+            c1.markdown(f"{':green[:material/check_circle:]' if ok else ':orange[:material/warning:]'} "
+                        f"**{f['source']}**: skew now **{f['applied_skew']:+d} s**, the logs say "
+                        f"**{f['suggested_skew']:+d} s** ({how}, {f['confidence']} confidence)")
+            c1.caption(f["explain"])
+            for line in f["evidence"][:2]:
+                c1.code(line[:240], language=None, wrap_lines=True)
+            if ok:
+                c2.markdown(":green[**Consistent**]")
+            else:
+                c2.button(f"Apply {f['suggested_skew']:+d} s", key=f"clock_apply_{i}", type="primary",
+                          icon=":material/schedule:", width="stretch", on_click=apply_skew, args=(f,))
+
+
 if NAV == "overview":
+    wrong = [f for f in CLOCK if f["status"] != "consistent"]
+    if wrong:
+        c1, c2 = st.columns([5, 1], vertical_alignment="center")
+        c1.warning(f"Clock check: the logs show that {len(wrong)} source(s) have a different clock error than the "
+                   f"one applied ({', '.join(f['source'] for f in wrong[:3])}). The order of events across "
+                   "servers may be wrong.", icon=":material/schedule:")
+        c2.button("Review", key="clock_review", width="stretch", on_click=set_filters, kwargs={"nav": "gaps"})
     if not filtered:
         html_block('<div class="note">No events match the current filters.</div>')
     else:
@@ -1131,6 +1268,47 @@ if NAV == "validation":
     st.caption("Purple = web-shell commands on the web server; orange = the attacker's login and commands on the "
                "database server. Only view 3 puts the login after the web shell, so only view 3 reveals the pivot.")
 
+    # Proof 3: the clock check finds the skew on its own.
+    c = (v or {}).get("clock_check")
+    if c:
+        html_block(
+            '<div class="section" style="margin-top:22px">Clock check, blind</div>'
+            '<div class="hint">Scenario 3 analysed again with the database server\'s skew REMOVED, as if nobody '
+            'knew its clock was wrong. The clock check has to find the error from the logs alone.</div>'
+            f'<div class="scard" style="--c:{"#10B981" if c["passed"] else "#EF4444"}"><div class="h">'
+            + (f'<span>Found {c["found_skew"]:+d} s (true {c["true_skew"]:+d} s)</span>'
+               if c.get("found_skew") is not None else '<span>Found nothing</span>') +
+            f'<span class="p">{"PASS" if c["passed"] else "FAIL"}</span></div>'
+            f'<div class="facts">{esc(c["text"])}</div>'
+            + "".join(f'<div class="facts"><code>{esc(line[:160])}</code></div>' for line in c.get("evidence", []))
+            + '</div>')
+
+    # Proof 4: speed and memory at scale (from  python run.py bench).
+    html_block('<div class="section" style="margin-top:22px">Speed at scale</div>')
+    bench_file = config.OUTPUT_DIR / "benchmark.json"
+    if bench_file.exists():
+        b = json.loads(bench_file.read_text(encoding="utf-8"))
+        big = b["runs"][-1]
+        html_block(
+            f'<div class="hint">Synthetic auth + nginx logs with one planted attack, run through the whole '
+            f'pipeline (hash, copy, parse, UTC, store, detect, report). Measured {esc(b["created_utc"])} on '
+            f'Python {esc(b["machine"]["python"])}, {esc(b["machine"]["system"])}.</div>')
+        chart = config.OUTPUT_DIR / "benchmark.svg"
+        if chart.exists():
+            st.image(str(chart), width="stretch")
+        st.dataframe(pd.DataFrame([{
+            "Lines": f"{r['lines']:,}", "Input (MB)": r["input_mb"], "Total (s)": r["seconds"],
+            "Lines / s": f"{r['lines_per_second']:,}", "Peak memory (MB)": r["peak_memory_mb"],
+            "Parse + store (s)": r["stages"]["parse_utc_store"], "Detect (s)": r["stages"]["detect"],
+            "Attack found": "yes" if r["attack_found"] else "NO",
+            "Alerts on noise": len(r["false_alarms"])} for r in b["runs"]]), hide_index=True, width="stretch")
+        if big["false_alarms"]:
+            st.caption("Alerts on the background noise in the largest run: "
+                       + "; ".join(big["false_alarms"][:3]))
+    else:
+        html_block('<div class="hint">Not measured on this machine yet. Run <code>python run.py bench</code> '
+                   '(about 2 minutes for 1 million lines) and reopen this page.</div>')
+
 
 if NAV == "evidence":
     a1, a2, _ = st.columns([1, 1, 2])
@@ -1149,6 +1327,14 @@ if NAV == "evidence":
         else:
             st.error("Integrity failure: at least one evidence file no longer matches its hash.",
                      icon=":material/error:")
+        chain = evidence.verify_custody()
+        if chain["status"] == "BROKEN":
+            st.error(f"Chain-of-custody log tampered: the hash chain breaks at line {chain['line']} "
+                     f"({chain['reason']}).", icon=":material/link_off:")
+        elif chain["status"] == "OK":
+            st.success(f"Chain-of-custody log intact: all {chain['sealed']} sealed entries verify "
+                       "(each is SHA-256 chained to the one before, so no line can be edited, removed "
+                       "or re-ordered unnoticed).", icon=":material/link:")
     if "report" in st.session_state:
         out = st.session_state["report"]
         r1, r2, _ = st.columns([1, 1, 2])
@@ -1173,11 +1359,9 @@ if NAV == "evidence":
                      hide_index=True, width="stretch")
 
     html_block('<div class="section" style="margin-top:12px">Chain of custody (newest first)</div>')
-    custody = []
-    for line in reversed(evidence.read_custody_log()[-300:]):
-        parts = line.split(" | ", 2)
-        if len(parts) == 3:
-            custody.append({"Time (UTC)": parts[0], "Action": parts[1], "Details": parts[2]})
+    custody = [{"Time (UTC)": c["time"], "Action": c["action"], "Details": c["details"],
+                "Seal": (c["seal"] or "-")[:16]}
+               for c in reversed(evidence.custody_entries()[-300:])]
     if custody:
         actions = sorted({c["Action"] for c in custody})
         show = st.pills("Action type", actions, selection_mode="multi", key="custody_filter")
@@ -1185,11 +1369,39 @@ if NAV == "evidence":
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=320,
                      column_config={"Details": st.column_config.TextColumn(width="large")})
 
+    html_block('<div class="section" style="margin-top:12px">Check a case ZIP</div>')
+    mine = seal.key_info()
+    html_block('<div class="note">Every exported case carries a seal: the SHA-256 of each file, signed '
+               'with this installation\'s Ed25519 key. Drop a case ZIP here to check that nothing in it '
+               'changed since export. This runs offline.'
+               + (f' This installation\'s key: <code>{esc(mine["fingerprint"])}</code>' if mine else '')
+               + '</div>')
+    k1, k2 = st.columns([2, 1])
+    case_zip = k1.file_uploader("Case ZIP", type=["zip"], key="verify_zip", label_visibility="collapsed")
+    trusted = k2.text_input("Trusted key fingerprint (optional)", key="verify_key",
+                            placeholder="e.g. 1a2b 3c4d ...", help="The fingerprint the analyst gave you. "
+                            "Leave empty to only check that the signature matches the key inside the ZIP.")
+    if case_zip is not None:
+        result = seal.verify_bundle(case_zip.getvalue(), trusted_fingerprint=trusted.strip() or None)
+        if result["ok"]:
+            st.success(f"{case_zip.name}: intact. Every check below passed or does not apply.",
+                       icon=":material/verified:")
+        else:
+            st.error(f"{case_zip.name}: FAILED. Something in this case changed after it was exported, "
+                     "or it was not sealed by ARIXA.", icon=":material/gpp_bad:")
+        html_block("".join(
+            f'<div class="scard" style="--c:{ {True: "#10B981", False: "#EF4444", None: "#94A3B8"}[c["ok"]] }">'
+            f'<div class="h"><span>{esc(c["name"])}</span><span class="p">'
+            f'{ {True: "PASS", False: "FAIL", None: "N/A"}[c["ok"]] }</span></div>'
+            f'<div class="facts">{esc(c["detail"])}</div></div>' for c in result["checks"]))
+
 # ---------------------------------------------------------------------------
 # Parsing gaps
 # ---------------------------------------------------------------------------
 if NAV == "gaps":
+    render_clock_check()
     gaps = database.get_gaps(conn)
+    html_block('<div class="section" style="margin-top:12px">Parsing gaps</div>')
     html_block(f'<div class="note">{len(gaps)} line(s) did not match a supported format. They are kept '
                'here and in <code>output/parsing_gaps.jsonl</code> instead of being silently dropped.</div>')
     if gaps:

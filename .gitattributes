@@ -1,0 +1,4 @@
+# Log files are evidence: store and check them out byte for byte, never convert line endings
+# (a CRLF conversion on Windows would change their SHA-256).
+*.log -text
+*.gz  binary

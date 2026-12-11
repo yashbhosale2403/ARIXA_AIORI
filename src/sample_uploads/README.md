@@ -7,7 +7,7 @@ Synthetic logs (documentation IP ranges, made-up users) for trying the dashboard
 
 One busy morning (10 Oct 2026, 09:00-11:40 IST) on server `prod-web01`. Drop **both files together**
 and keep the default settings (time zone **Asia/Kolkata**, skew **0**).
-Result: 155 events, **16 alerts** (5 critical), 4 parsing gaps.
+Result: 156 events, **21 alerts** (3 critical), 3 parsing gaps.
 
 | Time (IST) | Attacker | What happens | Alerts |
 |---|---|---|---|
@@ -34,4 +34,4 @@ Expected detections after uploading the first two files:
 brute force (HIGH) -> successful brute force (CRITICAL) -> privilege use (HIGH) on mail01, and
 web scan (WARN) -> scan then exploit (HIGH) -> SQL injection / path traversal (HIGH) -> web shell (CRITICAL) on the shop.
 
-Upload them one at a time when they need different settings (time zone / skew apply to every file in one upload).
+You can drop files with different settings together: the upload table has one row per file (time zone, skew in seconds, and an optional host name for web logs).

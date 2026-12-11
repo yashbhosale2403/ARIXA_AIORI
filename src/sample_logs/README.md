@@ -11,7 +11,7 @@ Host `bastion01`, local time Asia/Kolkata (UTC+05:30).
 in as `deploy`, then runs `sudo cat /etc/shadow` and `sudo useradd`. Normal lines
 (cron, user `alice`, one honest typo) are mixed in.
 **Expected:** brute force (HIGH, T1110) → successful brute force (CRITICAL, T1110)
-→ privilege use (HIGH, T1548). Gaps: an ISO-timestamp line, a truncated line, a corrupted line.
+→ privilege use (HIGH, T1548). Gaps: a journald JSON record, a truncated line, a corrupted line.
 
 ## 2. Web app exploit - `scenario2_web_exploit/access.log`
 Nginx combined log, offset `+0530`. `203.0.113.99` requests 14 missing pages in 13

@@ -3,6 +3,9 @@
 *.env
 .django_secret_key
 *.secret_key
+# Private key that signs case exports
+keys/
+*.pem
 
 # Generated forensic outputs and evidence
 *.db

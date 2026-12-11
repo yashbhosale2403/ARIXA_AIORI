@@ -6,6 +6,7 @@ York (-04:00 in summer) write very different local times for the same moment.
 Only after converting both to UTC (and fixing any clock that runs fast or slow)
 can we put events in the right order.
 """
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,13 +16,22 @@ import config
 MONTHS = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
           "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12}
 
+# logrotate's names for older copies of a log: auth.log.1, auth.log.2.gz, access.log-20261009.gz
+ROTATION_RE = re.compile(r"(\.\d+|-\d{8})?(\.gz)?$", re.I)
+
+
+def strip_rotation(name: str) -> str:
+    """'auth.log.2.gz' -> 'auth.log'. A rotated copy is the same log, just older."""
+    return ROTATION_RE.sub("", name, count=1)
+
 
 def settings_for(path) -> dict:
     """
     Look up the time settings for one log file in config.SOURCE_SETTINGS.
     A key matches if the file path ENDS with it. Unknown files get the defaults.
+    Rotated copies (auth.log.1, auth.log.2.gz) use the settings of the log they came from.
     """
-    posix = Path(path).resolve().as_posix()
+    posix = strip_rotation(Path(path).resolve().as_posix())
     result = {"timezone": config.DEFAULT_TIMEZONE, "skew_seconds": 0,
               "year": config.DEFAULT_YEAR, "matched_key": None}
     for key, values in config.SOURCE_SETTINGS.items():
@@ -77,6 +87,32 @@ def syslog_to_utc(month: str, day: int, time_str: str, tz_name: str,
     # For the one repeated hour when clocks go back, Python uses the first one (fold=0).
     local = datetime(year, MONTHS[month], day, hour, minute, second, tzinfo=zone)
     return local.astimezone(timezone.utc), notes
+
+
+def iso_to_utc(text: str, tz_name: str) -> tuple[datetime, bool]:
+    """
+    Convert an ISO-8601 / RFC 3339 syslog time such as '2026-10-09T02:31:07.512318+05:30' to UTC.
+    If the line carries an offset (or 'Z') it is used as written; if not, the configured
+    time zone applies (DST-aware). Fractions of a second are dropped, like every other time here.
+    Returns (utc_datetime, offset_was_in_line).
+    """
+    date_part, time_part = text[:10], text[11:]
+    offset = None
+    for i, ch in enumerate(time_part):
+        if ch in "Z+-":
+            time_part, offset = time_part[:i], time_part[i:]
+            break
+    hh, mm, ss = time_part[:8].split(":")
+    year, month, day = (int(x) for x in date_part.split("-"))
+    naive = datetime(year, month, day, int(hh), int(mm), int(ss))
+    if offset is None:
+        return naive.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc), False
+    if offset == "Z":
+        return naive.replace(tzinfo=timezone.utc), True
+    digits = offset[1:].replace(":", "")
+    sign = 1 if offset[0] == "+" else -1
+    tz = timezone(sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:4])))
+    return naive.replace(tzinfo=tz).astimezone(timezone.utc), True
 
 
 def offset_to_utc(text: str) -> datetime:

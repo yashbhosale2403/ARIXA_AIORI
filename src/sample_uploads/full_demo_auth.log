@@ -86,4 +86,4 @@ Oct 10 11:15:00 prod-web01 sshd[4019]: Accepted publickey for backupsvc from 10.
 Oct 10 11:16:00 prod-web01 sshd[4020]: Disconnected from user backupsvc 10.0.0.40 port 49822
 Oct 10 11:30:01 prod-web01 CRON[4011]: pam_unix(cron:session): session opened for user root by (uid=0)
 Oct 10 11:30:02 prod-web01 CRON[4012]: pam_unix(cron:session): session closed for user root
-2026-10-10T11:40:00.000+05:30 prod-web01 sshd[9999]: Connection closed by 10.0.0.30
+{"__REALTIME_TIMESTAMP":"1791612600000000","_HOSTNAME":"prod-web01","SYSLOG_IDENTIFIER":"sshd","_PID":"9999","MESSAGE":"Connection closed by 10.0.0.30"}

@@ -7,7 +7,7 @@ Built for the **AIORI-3 Hackathon - Problem Statement PS-013**.
 ![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-timeline-003B57?logo=sqlite&logoColor=white)
 ![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK-C8102E)
-![Tests](https://img.shields.io/badge/tests-14%20passing-brightgreen)
+[![Tests](https://github.com/aiori-hackathon/A3-PS013-TC479/actions/workflows/tests.yml/badge.svg)](https://github.com/aiori-hackathon/A3-PS013-TC479/actions/workflows/tests.yml)
 
 **Live demo (runs fully in your browser, no upload to any server):**
 https://forensic-timeline-showcase-xwfgup.v2.appdeploy.ai/
@@ -22,7 +22,7 @@ servers into **one UTC incident timeline**. It does four things:
 - **Protects the evidence:** every file is hashed with SHA-256 and every action goes into a
   chain-of-custody log.
 - **Fixes time:** it corrects time zones, daylight saving time and clock skew.
-- **Detects attacks:** 8 rules mapped to MITRE ATT&CK.
+- **Detects attacks:** 9 rules mapped to MITRE ATT&CK.
 - **Shows the attack:** a kill chain and an attack graph in an interactive Streamlit dashboard.
 
 It exports a Markdown or PDF incident report. An optional, guarded Google Gemini copilot can
@@ -45,10 +45,10 @@ correctly, proves the evidence was never changed, and points straight at the att
 
 | Feature | What you get |
 |---|---|
-| **Evidence integrity** | SHA-256 hash, read-only copy, manifest, append-only **chain of custody**, `verify` tamper check |
-| **Log parsing** | Linux `auth.log` (SSH, sudo, user changes) and Nginx/Apache combined `access.log`; unreadable lines go to a **parsing-gaps** report, never dropped silently |
-| **Time normalisation** | UTC with IANA time zones, **DST**, per-source **clock skew** correction, year inference for syslog |
-| **Detections** | 8 transparent rules mapped to **MITRE ATT&CK**, each citing its exact event IDs |
+| **Evidence integrity** | SHA-256 hash, read-only copy, manifest, append-only **chain of custody sealed with a SHA-256 hash chain**, `verify` tamper check for evidence and the custody log |
+| **Log parsing** | Linux `auth.log` (SSH, sudo, user changes) and Nginx/Apache combined `access.log`, including rotated copies (`auth.log.1`, `auth.log.2.gz`); unreadable lines go to a **parsing-gaps** report, never dropped silently |
+| **Time normalisation** | UTC with IANA time zones, **DST**, per-source **clock skew** correction (set per file at upload), year inference for syslog, ISO-8601 syslog (Ubuntu 24.04+) |
+| **Detections** | 9 transparent rules mapped to **MITRE ATT&CK**, each citing its exact event IDs |
 | **Visualisation** | Kill-chain strip, attacker → host → user **attack graph**, brush-to-zoom activity chart |
 | **Dashboard** | Filters (text, severity, IP, user, source, time), click-to-pivot event details, drag-and-drop upload, dark/light mode |
 | **Reporting** | Incident report (Markdown + PDF), case bundle ZIP, CSV and JSON exports |
@@ -61,12 +61,13 @@ correctly, proves the evidence was never changed, and points straight at the att
 |---|---|---|
 | R1 | SSH brute force / password spraying | T1110 |
 | R2 | Successful login after failures | T1078 |
-| R3 | Web scanning (404 bursts across 8+ paths) | T1595 |
+| R3 | Web scanning (10+ 404s within 5 min, across 8+ paths) | T1595 |
 | R4 | Scan followed by exploitation | T1190 |
-| R5 | SQL injection, path traversal, web shell | T1190, T1505.003 |
-| R6 | Lateral movement over SSH | T1021.004 |
+| R5 | Web shell, Log4Shell, SQL injection, path traversal, command injection, XSS (double URL-encoding decoded) | T1505.003, T1190 |
+| R6 | Lateral movement: SSH login to a *different* host soon after a web shell | T1021.004 |
 | R7 | Privilege escalation via sudo | T1548 |
 | R8 | Sensitive sudo commands (shadow dump, new user, SSH key, cron, SUID, data staging) | T1003.008, T1136.001, T1098.004, T1053.003, T1548.001, T1005 |
+| R9 | Distributed brute force: one account guessed from 5+ IPs, each below the R1 threshold | T1110 |
 
 ---
 
@@ -85,8 +86,8 @@ correctly, proves the evidence was never changed, and points straight at the att
 - **Real public logs** (cross-checked against an independent regex count):
   - LogHub OpenSSH: 2,000 lines, 0 parsing gaps, 9 brute-force IPs found.
   - Elastic Nginx: 51,462 requests and 0 false alarms. A naive 404 rule would flag 624 IPs.
-- **Quality:** 14 pytest tests pass. A Python ↔ TypeScript parity test confirms the browser
-  version gives identical results.
+- **Quality:** 23 pytest tests and the 3 validation scenarios run in GitHub Actions on every push,
+  on Python 3.10–3.14 (Ubuntu) and Windows.
 
 ---
 
@@ -95,8 +96,8 @@ correctly, proves the evidence was never changed, and points straight at the att
 Requires **Python 3.10+**.
 
 ```bash
-git clone https://github.com/<your-username>/arixa-forensic-timeline.git
-cd arixa-forensic-timeline
+git clone https://github.com/aiori-hackathon/A3-PS013-TC479.git
+cd A3-PS013-TC479/src
 pip install -r requirements.txt
 
 python run.py demo        # ingest 3 sample incidents, detect, verify, write the report
@@ -116,8 +117,8 @@ streamlit run app.py      # open the dashboard at http://localhost:8501
 
 ### Using the dashboard
 
-1. **Add evidence.** Drag `auth.log` / `access.log` files into the sidebar, pick the server's
-   time zone and clock skew, and click **Analyse**. Ready-made files are in `sample_uploads/`.
+1. **Add evidence.** Drag `auth.log` / `access.log` files into the sidebar, set each file's
+   time zone, clock skew and (for web logs) host name in the table, and click **Analyse**. Ready-made files are in `sample_uploads/`.
 2. **Investigate.** Use the Overview for the kill chain, attack graph and attack chain. Filter in
    the sidebar, drag across the chart to zoom, or click any timeline row to pivot.
 3. **Prove it.** The **Validation** tab shows the scorecard and the clock-skew proof. The
@@ -171,7 +172,7 @@ one-click tamper button.
 
 ```
 log files ─► evidence.py ─► parsers.py ─► normalize.py ─► database.py ─► detect.py ─► report.py
-             SHA-256 +      auth.log /    UTC, DST,       SQLite         R1-R8 +        Markdown /
+             SHA-256 +      auth.log /    UTC, DST,       SQLite         R1-R9 +        Markdown /
              custody log    access.log    clock skew      timeline       MITRE ATT&CK   PDF / ZIP
                             + gaps                                         │
                                                      attack_map.py ◄───────┤
@@ -197,7 +198,7 @@ src/evidence.py     SHA-256, manifest, chain of custody, verify
 src/parsers.py      auth.log + access.log parsers, gap reasons
 src/normalize.py    time zone / DST / skew -> UTC
 src/database.py     SQLite storage and safe searches
-src/detect.py       detection rules R1-R8
+src/detect.py       detection rules R1-R9
 src/attack_map.py   MITRE kill chain and attack graph
 src/report.py       Markdown / PDF report, case bundle
 src/ai_helper.py    optional Gemini copilot with redaction and validation
@@ -225,17 +226,18 @@ tests/              pytest tests
 
 **Python** · Streamlit · SQLite · pandas · Altair · Graphviz · fpdf2 · zoneinfo/tzdata · hashlib ·
 Google Gemini (`google-genai`) · pytest.
-**Browser edition:** TypeScript · Vite · Web Crypto API · Intl API. It runs 100% client-side.
+**Browser edition (the live demo):** TypeScript · Vite · Web Crypto API · Intl API. It runs 100%
+client-side. Its source is not in this repository; the Python tool in `src/` is the reference version.
 
 ## Limitations
 
-- Two log formats only. Other formats are reported as parsing gaps.
-- The 8 rules use fixed thresholds.
+- Two log formats only (plain or gzip-rotated). Other formats are reported as parsing gaps.
+- The 9 rules use fixed thresholds.
 - Clock skew is one constant per source.
 - It is built for a single analyst on one machine.
 
 **Roadmap:** Windows Event Logs, Sigma rules, automatic skew estimation, DuckDB for large logs,
-HMAC-signed custody.
+anchoring the custody hash chain with an RFC 3161 time-stamp.
 
 ## Scope and ethics
 

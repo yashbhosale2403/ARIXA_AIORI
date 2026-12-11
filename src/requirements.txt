@@ -5,6 +5,8 @@ tzdata                 # time-zone database; Windows needs this for zoneinfo
 # Optional extras (the tool still works if these are missing)
 fpdf2>=2.7             # PDF version of the report (Markdown is always produced)
 google-genai>=1.0      # optional Gemini AI helper, off unless GEMINI_API_KEY is set
+cryptography>=42       # signs every case ZIP (Ed25519); without it the case is listed by hash, unsigned
+python-evtx>=0.8       # reads binary Windows .evtx files (XML / JSON exports work without it)
 
 # For running the tests
 pytest

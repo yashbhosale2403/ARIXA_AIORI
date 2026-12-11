@@ -19,7 +19,7 @@ except ImportError:
     FontFace = None
 
 import config
-from src import database, evidence
+from src import database, evidence, exports
 
 AI_LABEL = "AI-generated - analyst verification required."
 
@@ -133,8 +133,13 @@ def build_markdown(conn) -> str:
     for m in manifest:
         md.append(f"| {m['source_label']} | {m['evidence_file']} | `{m['sha256']}` | "
                   f"{m['size_bytes']} | {m['ingested_utc']} | {verify.get(m['evidence_file'], '?')} |")
+    chain = evidence.verify_custody()
+    chain_text = {"OK": f"hash chain intact, {chain['sealed']} sealed entries, latest seal `{chain['head']}`",
+                  "EMPTY": "empty",
+                  "BROKEN": f"**HASH CHAIN BROKEN at line {chain['line']}** - {chain['reason']}"}[chain["status"]]
     md.append(f"\nChain of custody: `{config.CUSTODY_LOG_PATH.name}` "
-              f"({len(evidence.read_custody_log())} entries).\n")
+              f"({len(evidence.read_custody_log())} entries, {chain_text}). Each entry is sealed with "
+              "SHA-256(previous seal + entry), so any edited, deleted or re-ordered line is detected.\n")
 
     md.append("## 6. Time normalisation and assumptions\n")
     md.append("Every timestamp was converted to UTC. The following assumptions and "
@@ -143,6 +148,18 @@ def build_markdown(conn) -> str:
         md.append(f"- **{source}**")
         for n in items:
             md.append(f"  - {n}")
+    md.append("")
+    md.append("### Clock check\n")
+    from src import clockcheck, pipeline          # here, not at the top: pipeline imports this module's users
+    clock = clockcheck.check(conn, pipeline.load_source_settings())
+    if not clock:
+        md.append("No clock evidence in these logs (no clock-sync lines, no records shared between "
+                  "sources); the configured skew was used as it is.\n")
+    for f in clock:
+        md.append(f"- {'Consistent' if f['status'] == 'consistent' else '**Check**'}: "
+                  f"{_md_escape(clockcheck.summary_line(f))}. {_md_escape(f['explain'])}")
+        for line in f["evidence"][:1]:
+            md.append(f"  - evidence: `{line[:160].replace('`', chr(39))}`")
     md.append("")
 
     md.append("## 7. Parsing gaps\n")
@@ -1389,44 +1406,97 @@ def _csv(rows: list) -> str:
 
 CASE_README = """ARIXA Forensic Timeline - case export
 =====================================
-incident_report.md / .pdf / .html   the incident report (Markdown, PDF, and interactive HTML)
-timeline.csv                        every event, UTC, sorted by time (raw_log = original line)
-detections.csv                      rule-based detections with MITRE ATT&CK labels
-parsing_gaps.csv                    lines that could not be parsed
-evidence_manifest.json              SHA-256, size and collection time of every evidence copy
-evidence/                           the read-only evidence copies themselves
-chain_of_custody.log                append-only log of every action
-Re-hash the files in evidence/ and compare with evidence_manifest.json to confirm integrity.
+incident_report.md / .pdf / .html
+                            the incident report (Markdown, PDF, and interactive HTML)
+timeline.csv                every event, UTC, sorted by time (raw_log = original line)
+detections.csv              rule-based detections with MITRE ATT&CK labels
+parsing_gaps.csv            lines that could not be parsed
+evidence_manifest.json      SHA-256, size and collection time of every evidence copy
+evidence/                   the read-only evidence copies themselves
+exports/                    the same timeline for other tools:
+  timeline_timesketch.jsonl   Timesketch import (message, datetime, timestamp_desc + all fields)
+  timeline_l2t.csv            plaso / log2timeline l2t_csv super-timeline (Timeline Explorer, Excel)
+  iocs_stix2.json             STIX 2.1 bundle: external attacker IPs as indicators, MITRE ATT&CK
+                              techniques as attack patterns, with sightings
+chain_of_custody.log        append-only log of every action; each line ends with
+                            chain=SHA-256(previous line's chain value + this line without it),
+                            the first line chaining to 64 zeros (or, if older unsealed
+                            lines come first, to the SHA-256 of those lines)
+case_seal.json              SHA-256 of every file above, the evidence manifest, the custody
+                            head and the case numbers, as exported
+case_seal.sig               Ed25519 signature of case_seal.json (public key + fingerprint inside
+                            case_seal.json; compare the fingerprint with the one the analyst gave you)
+case_seal.tsr               only if requested: RFC 3161 time stamp of case_seal.json from a
+                            time-stamping authority. Check it with:
+                            openssl ts -verify -data case_seal.json -in case_seal.tsr -CAfile <TSA root>
+Check everything at once:   python run.py verify-bundle <this zip>   (works offline)
+Or by hand: re-hash the files in evidence/ and compare with evidence_manifest.json.
+The seal shows the export was not changed after it left the tool. It is not a forensic
+certification, and it does not prove the findings are right.
 """
 
 
-def build_case_bundle(conn) -> bytes:
-    """Return a ZIP (as bytes) of the full case, and record the export in the custody log."""
+def seal_case(conn, timestamp: bool = False, tsa_url: str = None) -> dict:
+    """
+    Build the full case ZIP and seal it (src/seal.py): a list of every file's SHA-256, signed with
+    this installation's Ed25519 key, plus an RFC 3161 time stamp when `timestamp` is True (opt-in:
+    only the seal's SHA-256 goes to the time-stamping authority). Records the export in the custody log.
+    Returns {"zip": bytes, "zip_sha256", "seal": seal.build_seal() result}.
+    """
+    from src import seal
     out = export(conn)                                   # fresh report (also logged)
+    try:
+        seal.signing_key()                               # make the key first: that is logged too
+    except (ValueError, OSError):
+        pass                                             # build_seal() reports it as a warning
     detections = database.get_detections(conn)
     for d in detections:
         d["event_ids"] = " ".join(str(i) for i in d["event_ids"])
 
+    files = {"README.txt": CASE_README.encode("utf-8"),
+             "incident_report.md": out["markdown"].read_bytes()}
+    if out["pdf"]:
+        files["incident_report.pdf"] = out["pdf"].read_bytes()
+    if out.get("html"):
+        files["incident_report.html"] = out["html"].read_bytes()
+    files["timeline.csv"] = _csv(database.all_events(conn)).encode("utf-8")
+    files["detections.csv"] = _csv(detections).encode("utf-8")
+    files["parsing_gaps.csv"] = _csv(database.get_gaps(conn)).encode("utf-8")
+    for name, data in exports.build_all(conn).items():
+        files[f"exports/{name}"] = data
+    manifest = evidence.load_manifest()
+    files["evidence_manifest.json"] = json.dumps(manifest, indent=2).encode("utf-8")
+    for entry in manifest:
+        copy = evidence.evidence_path(entry)
+        if copy.exists():
+            files[f"evidence/{entry['evidence_file']}"] = copy.read_bytes()
+    if config.CUSTODY_LOG_PATH.exists():
+        files["chain_of_custody.log"] = config.CUSTODY_LOG_PATH.read_bytes()
+    custody = evidence.verify_custody()
+    stats = database.stats(conn)
+    sealed = seal.build_seal({n: evidence.sha256_bytes(b) for n, b in files.items()}, manifest,
+                             custody.get("head"),
+                             {"events": stats["events"], "detections": len(detections),
+                              "parsing_gaps": stats.get("gaps"), "sources": len(manifest)},
+                             tsa_url=tsa_url, timestamp=timestamp)
+    files.update(sealed["files"])
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("README.txt", CASE_README)
-        z.write(out["markdown"], "incident_report.md")
-        if out["pdf"]:
-            z.write(out["pdf"], "incident_report.pdf")
-        if out.get("html"):
-            z.write(out["html"], "incident_report.html")
-        z.writestr("timeline.csv", _csv(database.all_events(conn)))
-        z.writestr("detections.csv", _csv(detections))
-        z.writestr("parsing_gaps.csv", _csv(database.get_gaps(conn)))
-        manifest = evidence.load_manifest()
-        z.writestr("evidence_manifest.json", json.dumps(manifest, indent=2))
-        for entry in manifest:
-            copy = evidence.evidence_path(entry)
-            if copy.exists():
-                z.write(copy, f"evidence/{entry['evidence_file']}")
-        if config.CUSTODY_LOG_PATH.exists():
-            z.write(config.CUSTODY_LOG_PATH, "chain_of_custody.log")
+        for name, data in files.items():
+            z.writestr(name, data)
     data = buf.getvalue()
-    evidence.log_custody("CASE_EXPORTED", {"zip_sha256": evidence.sha256_bytes(data),
-                                           "size_bytes": len(data)})
-    return data
+    details = {"zip_sha256": evidence.sha256_bytes(data), "size_bytes": len(data),
+               "seal_sha256": sealed["seal_sha256"], "signed_by": sealed["signed_by"]}
+    if sealed["timestamp"]:
+        details["timestamp"] = {"gen_time": sealed["timestamp"]["gen_time"], "tsa": sealed["timestamp"]["url"],
+                                "serial": sealed["timestamp"]["serial"]}
+    if sealed["warnings"]:
+        details["warnings"] = sealed["warnings"]
+    evidence.log_custody("CASE_EXPORTED", details)
+    return {"zip": data, "zip_sha256": details["zip_sha256"], "seal": sealed}
+
+
+def build_case_bundle(conn, timestamp: bool = False, tsa_url: str = None) -> bytes:
+    """Return the sealed case ZIP (as bytes); see seal_case()."""
+    return seal_case(conn, timestamp, tsa_url)["zip"]

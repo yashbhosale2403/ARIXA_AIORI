@@ -2,7 +2,8 @@
 database.py - one small local SQLite file holds the whole timeline.
 
 Tables:
-  timeline_events  - every parsed log line (the schema from the brief, unchanged)
+  timeline_events  - every parsed log line (the schema from the brief, unchanged; log_format is
+                     'Linux Auth' or 'Nginx Access', or 'Windows Event' for the extra Windows parser)
   detections       - suspicious patterns found by detect.py
   parsing_gaps     - lines we could not understand
   source_notes     - assumptions made per source (year, time zone, skew)
@@ -83,22 +84,35 @@ def clear_all(conn) -> None:
 
 
 
-def replace_source(conn, source_file: str, events: list, gaps: list, notes: list) -> None:
-    """Store one file's results, replacing anything stored earlier for that same file."""
+def replace_source(conn, source_file: str, events, gaps: list, notes) -> int:
+    """
+    Store one file's results, replacing anything stored earlier for that same file.
+    `events` may be a generator (see parsers.parse_stream): rows are written as they are parsed,
+    so a huge log never sits in memory. `gaps` and `notes` are read AFTER the events, so a
+    streaming parser can still be filling them while the events go in. Returns the event count.
+    """
+    count = 0
+
+    def rows():
+        nonlocal count
+        for e in events:
+            count += 1
+            yield (e["timestamp_utc"], e["source_file"], e["log_format"], e["source_ip"],
+                   e["username"], e["severity"], e["event_summary"], e["raw_log"])
+
     with conn:                                 # one transaction: all or nothing
         conn.execute("DELETE FROM timeline_events WHERE source_file = ?", (source_file,))
         conn.execute("DELETE FROM parsing_gaps WHERE source_file = ?", (source_file,))
         conn.execute("DELETE FROM source_notes WHERE source_file = ?", (source_file,))
         conn.executemany(
             "INSERT INTO timeline_events (timestamp_utc, source_file, log_format, source_ip, "
-            "username, severity, event_summary, raw_log) VALUES (?,?,?,?,?,?,?,?)",
-            [(e["timestamp_utc"], e["source_file"], e["log_format"], e["source_ip"],
-              e["username"], e["severity"], e["event_summary"], e["raw_log"]) for e in events])
+            "username, severity, event_summary, raw_log) VALUES (?,?,?,?,?,?,?,?)", rows())
         conn.executemany(
             "INSERT INTO parsing_gaps (source_file, line_number, reason, raw_line) VALUES (?,?,?,?)",
             [(g["source_file"], g["line_number"], g["reason"], g["raw_line"]) for g in gaps])
         conn.executemany("INSERT INTO source_notes (source_file, note) VALUES (?,?)",
-                         [(source_file, n) for n in notes])
+                         [(source_file, n) for n in sorted(set(notes))])
+    return count
 
 
 def save_detections(conn, detections: list) -> None:
@@ -127,6 +141,12 @@ def save_detections(conn, detections: list) -> None:
 def all_events(conn) -> list[dict]:
     rows = conn.execute("SELECT * FROM timeline_events ORDER BY timestamp_utc, id").fetchall()
     return [dict(r) for r in rows]
+
+
+def iter_events(conn):
+    """Every event in UTC order, one at a time (for timelines too big to load at once)."""
+    for r in conn.execute("SELECT * FROM timeline_events ORDER BY timestamp_utc, id"):
+        yield dict(r)
 
 
 def search(conn, ip=None, user=None, severity=None, after=None, before=None,

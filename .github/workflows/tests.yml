@@ -1,0 +1,39 @@
+# Runs the test suite and the three validation scenarios on every push and pull request.
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest          # the dashboard is demoed on Windows; zoneinfo needs tzdata there
+            python: "3.12"
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: src/requirements.txt
+      - name: Install
+        run: python -m pip install -r requirements.txt
+      - name: Unit and regression tests
+        run: python -m pytest -q
+      - name: Validation scenarios (every expected alert, no false positives)
+        run: python run.py validate

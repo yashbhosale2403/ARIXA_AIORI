@@ -15,7 +15,14 @@ from pathlib import Path
 import config
 from src import database, detect, evidence, normalize, parsers
 
-LOG_SUFFIXES = {".log", ".txt", ""}     # files we treat as logs when given a folder
+# Files we treat as logs when given a folder: text logs, journald / Windows JSON exports,
+# Windows XML exports and binary .evtx files.
+LOG_SUFFIXES = {".log", ".txt", "", ".json", ".jsonl", ".ndjson", ".xml", ".evtx"}
+
+
+def is_log_name(name: str) -> bool:
+    """auth.log, auth.log.1 and auth.log.2.gz (logrotate's names) all count; notes.tar.gz does not."""
+    return Path(normalize.strip_rotation(name)).suffix.lower() in LOG_SUFFIXES
 
 
 def find_log_files(paths) -> list[Path]:
@@ -25,7 +32,7 @@ def find_log_files(paths) -> list[Path]:
         p = Path(p)
         if p.is_dir():
             files += [f for f in sorted(p.rglob("*"))
-                      if f.is_file() and f.suffix.lower() in LOG_SUFFIXES]
+                      if f.is_file() and is_log_name(f.name)]
         elif p.is_file():
             files.append(p)
         else:
@@ -50,6 +57,66 @@ def save_timing(seconds: float, files: int, events: int) -> None:
     }, indent=2), encoding="utf-8")
 
 
+def load_source_settings() -> dict:
+    """{source label: the time zone, skew, year and host it was parsed with, and its evidence copy}."""
+    if not config.SOURCE_SETTINGS_PATH.exists():
+        return {}
+    try:
+        return json.loads(config.SOURCE_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _remember_settings(source: str, entry: dict, settings: dict, host: str) -> None:
+    saved = load_source_settings()
+    saved[source] = {"evidence_file": entry["evidence_file"], "timezone": settings["timezone"],
+                     "skew_seconds": settings.get("skew_seconds", 0) or 0, "year": settings.get("year"),
+                     "host": host, "matched_key": settings.get("matched_key")}
+    config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    config.SOURCE_SETTINGS_PATH.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+
+
+def reparse_source(source: str, skew_seconds: int, reason: str = "") -> dict:
+    """
+    Re-read one source with a new clock-skew correction (the clock check's Apply button).
+    The read-only evidence copy is parsed again after its SHA-256 is checked against the
+    manifest; the change is recorded in the chain of custody, then all rules run again.
+    """
+    saved = load_source_settings()
+    if source not in saved:
+        raise KeyError(f"{source} is not in the current timeline")
+    s = saved[source]
+    entry = next((e for e in evidence.load_manifest() if e["evidence_file"] == s["evidence_file"]), None)
+    if entry is None:
+        raise KeyError(f"no evidence copy recorded for {source}")
+    copy = evidence.evidence_path(entry)
+    if evidence.sha256_file(copy) != entry["sha256"]:
+        evidence.log_custody("EVIDENCE_COPY_MISMATCH", {"source": source, "evidence_file": entry["evidence_file"]})
+        raise ValueError(f"the evidence copy of {source} no longer matches its SHA-256; not re-parsed")
+
+    old = s.get("skew_seconds", 0) or 0
+    settings = {"timezone": s["timezone"], "skew_seconds": int(skew_seconds), "year": s.get("year"),
+                "matched_key": s.get("matched_key")}
+    gaps, notes = [], {f"clock skew changed from {old:+} s to {int(skew_seconds):+} s by the analyst"
+                       + (f" ({reason})" if reason else "")}
+    if s.get("host"):
+        notes.add(parsers.HOST_NOTE + s["host"])
+    conn = database.connect()
+    events = parsers.parse_stream(copy, source, settings, gaps, notes)
+    count = database.replace_source(conn, source, events, gaps, notes)
+    _remember_settings(source, entry, settings, s.get("host") or "")
+    detections = detect.run_detections(conn)
+    write_gaps_file(conn)
+    if config.AI_SUMMARY_PATH.exists():
+        config.AI_SUMMARY_PATH.unlink()          # the timeline changed, so an old AI narrative is stale
+    evidence.log_custody("SKEW_APPLIED", {"source": source, "sha256": entry["sha256"], "old_skew_seconds": old,
+                                          "new_skew_seconds": int(skew_seconds), "reason": reason,
+                                          "events": count, "detections": len(detections)})
+    conn.close()
+    return {"source": source, "events": count, "gaps": len(gaps), "detections": len(detections),
+            "old_skew": old, "new_skew": int(skew_seconds)}
+
+
 def reset_outputs() -> None:
     """Start a fresh timeline (evidence/ and the custody log are kept on purpose)."""
     # Empty the tables rather than deleting the file: on Windows the file cannot be
@@ -57,7 +124,7 @@ def reset_outputs() -> None:
     conn = database.connect()
     database.clear_all(conn)
     conn.close()
-    for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH):
+    for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH, config.SOURCE_SETTINGS_PATH):
         if path.exists():
             path.unlink()
 
@@ -72,7 +139,7 @@ def delete_session() -> dict:
     database.clear_all(conn)
     conn.close()
     for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH, config.TIMING_PATH,
-                 config.REPORT_MD_PATH, config.REPORT_PDF_PATH):
+                 config.REPORT_MD_PATH, config.REPORT_PDF_PATH, config.SOURCE_SETTINGS_PATH):
         if path.exists():
             path.unlink()
 
@@ -91,11 +158,13 @@ def delete_session() -> dict:
     return {"evidence_removed": len(removed)}
 
 
-def ingest(paths, verbose=True, overrides=None, progress=None) -> dict:
+def ingest(paths, verbose=True, overrides=None, progress=None, per_file=None) -> dict:
     """
     Run the whole pipeline on files/folders. Returns a small summary dict.
-    overrides - optional {"timezone": ..., "skew_seconds": ...} applied to every file
-                (used by the dashboard's drag-and-drop upload).
+    overrides - optional {"timezone": ..., "skew_seconds": ...} applied to every file.
+    per_file  - optional {path: {"timezone": ..., "skew_seconds": ..., "host": ...}} for single files;
+                wins over `overrides`. Used by the dashboard upload, where every dropped file can
+                come from a different server (own time zone, own clock error, own host name).
     progress  - optional callback(stage, label, fraction 0..1) so the dashboard can show a loading
                 bar. Time spent inside it is NOT counted in the measured triage time.
     """
@@ -112,6 +181,7 @@ def ingest(paths, verbose=True, overrides=None, progress=None) -> dict:
 
     files = find_log_files(paths)
     conn = database.connect()
+    per_file = {Path(p).resolve(): dict(s) for p, s in (per_file or {}).items()}
 
     for i, path in enumerate(files):
         share = 0.8 / max(len(files), 1)          # files take 0-80% of the bar, analysis the rest
@@ -120,24 +190,31 @@ def ingest(paths, verbose=True, overrides=None, progress=None) -> dict:
         entry = evidence.collect(path)
         report("parse", f"Parsing {path.name} and converting every timestamp to UTC", i * share + share / 2)
         settings = normalize.settings_for(path)
-        if overrides:
-            settings.update(overrides)
+        chosen = {**(overrides or {}), **per_file.get(Path(path).resolve(), {})}
+        host = (chosen.pop("host", None) or "").strip()
+        if chosen:
+            settings.update(chosen)
             settings["matched_key"] = "set by analyst at upload"
         source = entry["source_label"]
 
-        # 2. Examination: parse each line and convert its time to UTC.
-        events, gaps, notes = parsers.parse_file(evidence.evidence_path(entry), source, settings)
-        if overrides:
-            notes.append("time zone and clock skew chosen by the analyst at upload")
+        # 2. Examination: parse each line and convert its time to UTC. Events stream straight
+        #    into the database, so the size of a log is limited by disk, not memory.
+        gaps, notes = [], set()
+        if chosen:
+            notes.add("time zone and clock skew chosen by the analyst at upload")
+        if host:
+            notes.add(parsers.HOST_NOTE + host)
         elif settings["matched_key"] is None:
-            notes.append(f"source not listed in config.SOURCE_SETTINGS; used defaults "
-                         f"(time zone {settings['timezone']}, no skew)")
-        database.replace_source(conn, source, events, gaps, notes)
+            notes.add(f"source not listed in config.SOURCE_SETTINGS; used defaults "
+                      f"(time zone {settings['timezone']}, no skew)")
+        events = parsers.parse_stream(evidence.evidence_path(entry), source, settings, gaps, notes)
+        count = database.replace_source(conn, source, events, gaps, notes)
+        _remember_settings(source, entry, settings, host)
         say(f"  + {source:45s} sha256={entry['sha256'][:16]}...  "
-            f"{len(events):3d} events, {len(gaps)} gaps")
+            f"{count:3d} events, {len(gaps)} gaps")
 
     # 3. Analysis: run the detection rules over the whole timeline.
-    report("detect", "Running 8 detection rules and mapping MITRE ATT&CK", 0.85)
+    report("detect", "Running 9 detection rules and mapping MITRE ATT&CK", 0.85)
     detections = detect.run_detections(conn)
     write_gaps_file(conn)
     if config.AI_SUMMARY_PATH.exists():

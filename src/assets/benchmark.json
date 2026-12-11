@@ -1,0 +1,105 @@
+{
+  "created_utc": "2026-12-10T19:13:13Z",
+  "machine": {
+    "python": "3.14.3",
+    "system": "Windows 11",
+    "processor": "AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD",
+    "cpus": 16
+  },
+  "manual_baseline_minutes": 45,
+  "runs": [
+    {
+      "lines": 10000,
+      "input_mb": 1.1,
+      "events": 10024,
+      "gaps": 0,
+      "detections": 9,
+      "seconds": 2.37,
+      "lines_per_second": 4215,
+      "stages": {
+        "hash_and_copy": 0.103,
+        "parse_utc_store": 0.435,
+        "detect": 0.174,
+        "custody": 0.03,
+        "report": 1.634
+      },
+      "peak_memory_mb": 71.2,
+      "db_mb": 2.7,
+      "rules_found": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8"
+      ],
+      "attack_found": true,
+      "false_alarms": [],
+      "generate_seconds": 0.07
+    },
+    {
+      "lines": 100000,
+      "input_mb": 11.0,
+      "events": 100024,
+      "gaps": 0,
+      "detections": 9,
+      "seconds": 8.04,
+      "lines_per_second": 12445,
+      "stages": {
+        "hash_and_copy": 0.116,
+        "parse_utc_store": 4.084,
+        "detect": 1.753,
+        "custody": 0.188,
+        "report": 2.062
+      },
+      "peak_memory_mb": 71.2,
+      "db_mb": 26.4,
+      "rules_found": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8"
+      ],
+      "attack_found": true,
+      "false_alarms": [],
+      "generate_seconds": 0.76
+    },
+    {
+      "lines": 1000000,
+      "input_mb": 110.0,
+      "events": 1000024,
+      "gaps": 0,
+      "detections": 9,
+      "seconds": 67.15,
+      "lines_per_second": 14892,
+      "stages": {
+        "hash_and_copy": 0.428,
+        "parse_utc_store": 40.454,
+        "detect": 17.443,
+        "custody": 1.985,
+        "report": 8.799
+      },
+      "peak_memory_mb": 181.8,
+      "db_mb": 264.9,
+      "rules_found": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8"
+      ],
+      "attack_found": true,
+      "false_alarms": [],
+      "generate_seconds": 8.04
+    }
+  ]
+}

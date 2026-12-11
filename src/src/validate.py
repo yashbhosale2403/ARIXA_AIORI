@@ -6,6 +6,8 @@ validate.py - proves the tool works, with numbers.
                       compares what was found with what should be found.
   clock_comparison()  shows scenario 3 three ways - raw local time, UTC without the clock
                       fix, UTC with the clock fix - to prove why time normalisation matters.
+  clock_proof()       (part of run) analyses scenario 3 with db01's skew REMOVED and checks
+                      that the clock check finds the 180 s on its own from the logs.
 
 Run from the command line:   python run.py validate
 The dashboard calls:         python -m src.validate --json   (a separate process)
@@ -30,7 +32,7 @@ EXPECTED = {
         "title": "SSH brute force",
         "rules": ["R1-brute-force", "R2-successful-brute-force", "R7-privilege-escalation",
                   "R8-T1003.008", "R8-T1136.001"],
-        "events": 32, "gaps": 3,
+        "events": 33, "gaps": 2,
     },
     "scenario2_web_exploit": {
         "title": "Web app exploit",
@@ -41,7 +43,7 @@ EXPECTED = {
         "title": "Multi-time-zone breach",
         "rules": ["R3-web-scan", "R4-scan-then-exploit", "R5-webshell", "R6-lateral-movement",
                   "R7-privilege-escalation", "R8-T1005"],
-        "events": 27, "gaps": 1,
+        "events": 28, "gaps": 1,
     },
 }
 
@@ -49,13 +51,22 @@ RULE_NAMES = {
     "R1-brute-force": "Brute force", "R2-successful-brute-force": "Successful brute force",
     "R3-web-scan": "Web scan", "R4-scan-then-exploit": "Scan then exploit",
     "R5-sqli": "SQL injection", "R5-lfi": "Path traversal", "R5-webshell": "Web shell",
+    "R5-cmdi": "Command injection", "R5-xss": "Cross-site scripting", "R5-log4shell": "Log4Shell",
     "R6-lateral-movement": "Lateral movement", "R7-privilege-escalation": "Privilege use",
     "R8-T1003.008": "Read /etc/shadow", "R8-T1136.001": "Account created", "R8-T1005": "Database dumped",
+    "R8-T1098.004": "SSH key added", "R8-T1053.003": "Cron changed", "R8-T1548.001": "SUID bit set",
+    "R8-T1098": "Added to admin group", "R8-T1003.002": "SAM hive saved", "R8-T1003.001": "LSASS dumped",
+    "R8-T1490": "Backups deleted", "R8-T1053.005": "Scheduled task", "R8-T1059.001": "Encoded PowerShell",
+    "R8-T1070.001": "Log cleared",
+    "R9-distributed-brute-force": "Distributed brute force",
 }
+
+CLOCK_PROOF = {"scenario": "scenario3_multi_timezone", "file": "db01_auth.log", "true_skew": 180}
 
 PATH_SETTINGS = ("EVIDENCE_DIR", "OUTPUT_DIR", "MANIFEST_PATH", "CUSTODY_LOG_PATH", "DB_PATH",
                  "GAPS_PATH", "TIMING_PATH", "AI_SUMMARY_PATH", "REPORT_MD_PATH", "REPORT_PDF_PATH",
-                 "UPLOADS_DIR")
+                 "REPORT_HTML_PATH",
+                 "UPLOADS_DIR", "SOURCE_SETTINGS_PATH")
 
 
 def _point_config_at(folder: Path) -> None:
@@ -69,8 +80,10 @@ def _point_config_at(folder: Path) -> None:
     config.GAPS_PATH = config.OUTPUT_DIR / "parsing_gaps.jsonl"
     config.TIMING_PATH = config.OUTPUT_DIR / "triage_times.json"
     config.AI_SUMMARY_PATH = config.OUTPUT_DIR / "ai_summary.json"
+    config.SOURCE_SETTINGS_PATH = config.OUTPUT_DIR / "source_settings.json"
     config.REPORT_MD_PATH = config.OUTPUT_DIR / "incident_report.md"
     config.REPORT_PDF_PATH = config.OUTPUT_DIR / "incident_report.pdf"
+    config.REPORT_HTML_PATH = config.OUTPUT_DIR / "incident_report.html"
 
 
 def _remove(folder: Path) -> None:
@@ -115,6 +128,8 @@ def run() -> dict:
                 "passed": not missing and not extra and stats["gaps"] == exp["gaps"]
                           and all(r["status"] == "OK" for r in integrity),
             })
+        _point_config_at(work / "clock_proof")
+        clock = clock_proof()
     finally:
         for name, value in saved.items():          # put the real paths back
             setattr(config, name, value)
@@ -122,6 +137,7 @@ def run() -> dict:
 
     return {
         "scenarios": results,
+        "clock_check": clock,
         "passed": sum(r["passed"] for r in results), "total": len(results),
         "alerts_expected": sum(len(r["expected"]) for r in results),
         "alerts_found": sum(len(r["expected"]) - len(r["missing"]) for r in results),
@@ -131,6 +147,44 @@ def run() -> dict:
         "rule_names": RULE_NAMES,
         "ran_utc": evidence.now_utc_iso(),
     }
+
+
+def clock_proof() -> dict:
+    """
+    Blind test of the clock check: analyse scenario 3 as if nobody knew db01's clock was wrong
+    (skew 0), let clockcheck find the error from the logs alone, apply it, and see whether the
+    alerts that the wrong clock hid come back. Runs in whatever case config points at.
+    """
+    from src import clockcheck, database, pipeline
+
+    folder = config.SAMPLE_LOGS_DIR / CLOCK_PROOF["scenario"]
+    target = folder / CLOCK_PROOF["file"]
+    if not target.exists():
+        return {"passed": False, "text": "scenario 3 not found"}
+    zone = normalize.settings_for(target)["timezone"]
+    pipeline.ingest([folder], verbose=False, per_file={target: {"timezone": zone, "skew_seconds": 0}})
+    conn = database.connect()
+    before = {d["rule"] for d in database.get_detections(conn)}
+    source = evidence.source_label(target)
+    found = [f for f in clockcheck.check(conn, pipeline.load_source_settings()) if f["source"] == source]
+    conn.close()
+    if not found:
+        return {"passed": False, "source": source, "true_skew": CLOCK_PROOF["true_skew"], "found_skew": None,
+                "text": "the clock check found nothing"}
+    best = found[0]
+    pipeline.reparse_source(source, best["suggested_skew"], "validation: clock check, blind")
+    conn = database.connect()
+    after = {d["rule"] for d in database.get_detections(conn)}
+    conn.close()
+    restored = sorted(after - before)
+    ok = abs(best["suggested_skew"] - CLOCK_PROOF["true_skew"]) <= clockcheck.TOLERANCE
+    return {"passed": ok and set(EXPECTED[CLOCK_PROOF["scenario"]]["rules"]) <= after,
+            "source": source, "true_skew": CLOCK_PROOF["true_skew"], "found_skew": best["suggested_skew"],
+            "how": best["kind"], "confidence": best["confidence"], "evidence": best["evidence"][:1],
+            "rules_restored": restored,
+            "text": f"skew removed from {CLOCK_PROOF['file']}; the clock check found "
+                    f"{best['suggested_skew']:+d} s (true {CLOCK_PROOF['true_skew']:+d} s) and applying it brought back "
+                    + (", ".join(RULE_NAMES.get(r, r) for r in restored) or "nothing")}
 
 
 # ---------------------------------------------------------------------------

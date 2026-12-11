@@ -6,8 +6,10 @@ What happens here:
   2. A copy is placed in the evidence/ folder and marked READ-ONLY.
      The original file is never opened for writing.
   3. A manifest (evidence/manifest.json) lists each copy: name, hash, size, time.
-  4. Every action is appended to evidence/chain_of_custody.log.
-  5. verify() re-hashes every copy and says OK or MISMATCH (the tamper check).
+  4. Every action is appended to evidence/chain_of_custody.log, and each line is sealed
+     with a SHA-256 hash chain (like a mini blockchain), so the log itself is tamper-evident.
+  5. verify() re-hashes every copy and says OK or MISMATCH (the tamper check);
+     verify_custody() re-computes the custody log's hash chain.
 """
 import hashlib
 import json
@@ -50,18 +52,90 @@ def now_utc_iso() -> str:
 # ---------------------------------------------------------------------------
 # Chain of custody (append-only log of every action)
 # ---------------------------------------------------------------------------
+CHAIN_MARK = " | chain="
+GENESIS = "0" * 64
+
+
+def _split_chain(line: str):
+    """'<entry> | chain=<hex>' -> ('<entry>', '<hex>'); a line without a seal -> (line, None)."""
+    if CHAIN_MARK in line:
+        body, seal = line.rsplit(CHAIN_MARK, 1)
+        return body, seal
+    return line, None
+
+
+def _previous_seal(existing: list[str]) -> str:
+    """The value the next entry is chained to: the last seal, or a hash anchoring older unsealed lines."""
+    if not existing:
+        return GENESIS
+    seal = _split_chain(existing[-1])[1]
+    return seal if seal else sha256_text("".join(l + "\n" for l in existing))
+
+
 def log_custody(action: str, details: dict) -> None:
-    """Append one line: '<utc time> | <ACTION> | <json details>'. Never rewrites old lines."""
+    """
+    Append one line: '<utc time> | <ACTION> | <json details> | chain=<sha256>'. Never rewrites old lines.
+    Each line is sealed with SHA-256(previous seal + this entry), so editing, deleting or
+    re-ordering any earlier line breaks every seal after it (see verify_custody()).
+    """
     config.EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    line = f"{now_utc_iso()} | {action} | {json.dumps(details, sort_keys=True)}\n"
+    body = f"{now_utc_iso()} | {action} | {json.dumps(details, sort_keys=True)}"
+    seal = sha256_text(_previous_seal(read_custody_log()) + body)
     with open(config.CUSTODY_LOG_PATH, "a", encoding="utf-8") as f:   # "a" = append only
-        f.write(line)
+        f.write(f"{body}{CHAIN_MARK}{seal}\n")
 
 
 def read_custody_log() -> list[str]:
     if not config.CUSTODY_LOG_PATH.exists():
         return []
     return config.CUSTODY_LOG_PATH.read_text(encoding="utf-8").splitlines()
+
+
+def custody_entries() -> list[dict]:
+    """The custody log as rows: time, action, details, seal (newest last)."""
+    rows = []
+    for line in read_custody_log():
+        body, seal = _split_chain(line)
+        parts = body.split(" | ", 2)
+        if len(parts) == 3:
+            rows.append({"time": parts[0], "action": parts[1], "details": parts[2], "seal": seal})
+    return rows
+
+
+def verify_custody(lines: list = None) -> dict:
+    """
+    Re-compute the hash chain of the custody log.
+    status: OK (every seal matches), BROKEN (a line was edited, deleted, inserted or re-ordered;
+    'line' says where the chain first fails) or EMPTY. Lines written before sealing existed
+    ('legacy') are covered by the first seal that follows them. 'head' is the latest seal: write it
+    down (every report prints it) and a later cut-off of the newest lines becomes visible too.
+    `lines` checks another copy of the log (e.g. the one inside a case ZIP) instead of the live one.
+    """
+    lines = read_custody_log() if lines is None else lines
+    if not lines:
+        return {"status": "EMPTY", "entries": 0, "sealed": 0, "legacy": 0, "line": None, "reason": "",
+                "head": None}
+    sealed = legacy = 0
+    prev = GENESIS
+    for i, line in enumerate(lines):
+        body, seal = _split_chain(line)
+        if seal is None:
+            if sealed:
+                return {"status": "BROKEN", "entries": len(lines), "sealed": sealed, "legacy": legacy,
+                        "line": i + 1, "reason": "unsealed line after sealing started (inserted or edited)",
+                        "head": None}
+            legacy += 1
+            continue
+        if legacy and not sealed:                   # first seal: it also covers the older lines
+            prev = _previous_seal(lines[:i])
+        if sha256_text(prev + body) != seal:
+            return {"status": "BROKEN", "entries": len(lines), "sealed": sealed, "legacy": legacy,
+                    "line": i + 1, "reason": "seal does not match: this line or one before it was changed, "
+                                             "removed or re-ordered", "head": None}
+        prev = seal
+        sealed += 1
+    return {"status": "OK", "entries": len(lines), "sealed": sealed, "legacy": legacy, "line": None,
+            "reason": "", "head": prev if sealed else None}
 
 
 # ---------------------------------------------------------------------------
@@ -205,9 +279,9 @@ def restore_evidence(target_file: str = None) -> dict:
             if not restored_ok:
                 source_name = Path(entry["source_label"]).name
                 candidate_dirs = [
-                    config.BASE_DIR / "SAMPLE_LOGS_READY_TO_USE",
+                    config.PROJECT_DIR.parent / "SAMPLE_LOGS_READY_TO_USE",
                     config.SAMPLE_LOGS_DIR,
-                    config.BASE_DIR / "uploads"
+                    config.UPLOADS_DIR
                 ]
                 for cdir in candidate_dirs:
                     if not cdir.exists():

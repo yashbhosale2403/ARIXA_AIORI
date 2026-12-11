@@ -20,9 +20,11 @@ TACTICS = [
     ("TA0002", "Execution", "Running commands"),
     ("TA0003", "Persistence", "Staying in"),
     ("TA0004", "Privilege Escalation", "Becoming admin"),
+    ("TA0005", "Defense Evasion", "Hiding tracks"),
     ("TA0006", "Credential Access", "Stealing passwords"),
     ("TA0008", "Lateral Movement", "Moving to other hosts"),
     ("TA0009", "Collection", "Gathering data"),
+    ("TA0040", "Impact", "Destroying or locking data"),
 ]
 
 # Which tactic(s) each technique label used by detect.py belongs to.
@@ -40,13 +42,26 @@ TECHNIQUE_TACTICS = {
     "T1003.008": ["Credential Access"],
     "T1021.004": ["Lateral Movement"],
     "T1005": ["Collection"],
+    # Windows (process starts and Security events)
+    "T1098": ["Persistence"],
+    "T1053.005": ["Persistence", "Execution"],
+    "T1059.001": ["Execution"],
+    "T1003.001": ["Credential Access"],
+    "T1003.002": ["Credential Access"],
+    "T1070.001": ["Defense Evasion"],
+    "T1490": ["Impact"],
 }
 
 SEVERITY_RANK = database.SEVERITY_RANK
 
 # Short edge labels for the risky-command techniques (keeps the graph compact).
 SHORT_LABELS = {"T1003.008": "read /etc/shadow", "T1136.001": "add user", "T1098.004": "add SSH key",
-                "T1053.003": "edit cron", "T1548.001": "set SUID", "T1005": "dump DB"}
+                "T1053.003": "edit cron", "T1548.001": "set SUID", "T1005": "dump DB",
+                "T1098": "add to admins", "T1003.002": "dump SAM", "T1003.001": "dump LSASS",
+                "T1490": "delete backups", "T1053.005": "add task", "T1059.001": "encoded PowerShell",
+                "T1070.001": "clear log"}
+R5_LABELS = {"R5-sqli": "SQL injection", "R5-lfi": "path traversal", "R5-cmdi": "command injection",
+             "R5-xss": "XSS", "R5-log4shell": "Log4Shell"}
 
 
 def kill_chain(detections: list) -> list[dict]:
@@ -77,12 +92,14 @@ def _is_internal(ip: str) -> bool:
         return False
 
 
-def _host(event: dict, details: dict) -> str:
+def _host(event: dict, details: dict, hosts: dict = None) -> str:
     """Host name from the syslog header, or a short name for a web server log."""
     if details.get("host"):
         return details["host"]
-    path = PurePosixPath(event["source_file"])
-    name = path.parent.name if path.stem in ("access", "auth") else path.stem.replace("_access", "")
+    name = parsers.host_for(event["source_file"], details, hosts)
+    if not name:                                   # host unknown: name it after the upload folder
+        path = PurePosixPath(event["source_file"])
+        name = path.parent.name or path.stem
     return f"web server\n{name}"
 
 
@@ -126,8 +143,10 @@ def _build(conn, detections: list) -> "_Graph":
       host -> web shell             (web shell on that server)
       web shell -> internal IP      (pivot)  -> next host  (lateral movement)
       host -> account -> root       (logged in as, then sudo)
+      account -> system changes     (Windows: risky commands, new accounts, cleared logs)
     """
     g = _Graph()
+    hosts = parsers.analyst_hosts(database.get_source_notes(conn))
     for d in detections:
         events = database.get_events_by_ids(conn, d["event_ids"])
         for e in events:
@@ -139,13 +158,13 @@ def _build(conn, detections: list) -> "_Graph":
             return g.node(f"ip:{ip}", ip, kind)
 
         def host_node(e):
-            h = _host(e, e["details"])
+            h = _host(e, e["details"], hosts)
             return g.node(f"host:{h}", h, "host")
 
         def account_node(e, user=None):
-            h = _host(e, e["details"])
+            h = _host(e, e["details"], hosts)
             user = user or e["username"]
-            kind = "privileged" if user in ("root", "postgres", "Administrator") else "account"
+            kind = "privileged" if str(user).lower() in ("root", "postgres", "administrator") else "account"
             return g.node(f"acct:{h}:{user}", user, kind)
 
         first = events[0] if events else None
@@ -154,29 +173,41 @@ def _build(conn, detections: list) -> "_Graph":
         if rule == "R1-brute-force":
             g.edge(ip_node(d["source_ip"]), host_node(first), f"brute force x{len(events)}", sev)
         elif rule == "R2-successful-brute-force":
-            g.edge(ip_node(d["source_ip"]), host_node(first), "SSH login", sev)
+            g.edge(ip_node(d["source_ip"]), host_node(first),
+                   "logon" if first["log_format"] == parsers.WINEVT else "SSH login", sev)
             g.edge(host_node(first), account_node(first), "valid account", sev)
+        elif rule == "R9-distributed-brute-force":
+            n_ips = len({e["source_ip"] for e in events})
+            swarm = g.node(f"swarm:{_host(first, first['details'], hosts)}:{first['username']}",
+                           f"{n_ips} IPs\n(distributed)", "attacker")
+            g.edge(swarm, host_node(first), f"guess '{first['username']}' x{len(events)}", sev)
         elif rule == "R3-web-scan":
             g.edge(ip_node(d["source_ip"]), host_node(first), f"scan {len(events)}x404", sev)
-        elif rule in ("R5-sqli", "R5-lfi"):
-            g.edge(ip_node(d["source_ip"]), host_node(first),
-                   "SQL injection" if rule == "R5-sqli" else "path traversal", sev)
+        elif rule.startswith("R5-") and rule != "R5-webshell":
+            g.edge(ip_node(d["source_ip"]), host_node(first), R5_LABELS.get(rule, d["title"]), sev)
         elif rule == "R5-webshell":
             path = first["details"].get("path", "").split("?")[0]
-            shell = g.node(f"shell:{_host(first, first['details'])}:{path}", f"web shell\n{path}", "shell")
+            shell = g.node(f"shell:{_host(first, first['details'], hosts)}:{path}", f"web shell\n{path}", "shell")
             g.edge(ip_node(d["source_ip"]), host_node(first), "uploads shell", sev)
             g.edge(host_node(first), shell, f"{len(events)} commands", sev)
         elif rule == "R6-lateral-movement" and len(events) >= 2:
             shell_evt, login = events[0], events[-1]
             path = shell_evt["details"].get("path", "").split("?")[0]
-            shell = g.node(f"shell:{_host(shell_evt, shell_evt['details'])}:{path}",
+            shell = g.node(f"shell:{_host(shell_evt, shell_evt['details'], hosts)}:{path}",
                            f"web shell\n{path}", "shell")
             pivot = ip_node(login["source_ip"])
             g.edge(shell, pivot, "pivot", sev)
-            g.edge(pivot, host_node(login), f"SSH as {login['username']}", sev)
+            how = "logon" if login["log_format"] == parsers.WINEVT else "SSH"
+            g.edge(pivot, host_node(login), f"{how} as {login['username']}", sev)
             g.edge(host_node(login), account_node(login), "valid account", sev)
         elif rule == "R7-privilege-escalation" or rule.startswith("R8-"):
             for e in events:
+                if e["details"].get("kind") in ("process", "account_created", "log_cleared"):
+                    # Windows: the account changed something risky on that machine
+                    h = _host(e, e["details"], hosts)
+                    changes = g.node(f"changes:{h}", f"system changes\n{h.split('.')[0]}", "impact")
+                    g.edge(account_node(e), changes, SHORT_LABELS.get(d["mitre"], d["title"]), sev)
+                    continue
                 if e["details"].get("kind") != "sudo":
                     continue
                 target = re.search(r" as (\S+?):", e["event_summary"])
@@ -194,6 +225,8 @@ def _to_dot(g: "_Graph", palette: dict) -> str:
         "shell": f'shape=note, style="filled", fillcolor="{palette["shell"]}", fontcolor="#FFFFFF"',
         "account": f'shape=ellipse, style="filled", fillcolor="{palette["account"]}", fontcolor="#FFFFFF"',
         "privileged": f'shape=doubleoctagon, style="filled", fillcolor="{palette["privileged"]}", fontcolor="#FFFFFF"',
+        "impact": f'shape=folder, style="filled", fillcolor="{palette.get("impact", palette["shell"])}", '
+                  f'fontcolor="#FFFFFF"',
     }
     lines = ["digraph attack {",
              f'  graph [rankdir=TB, bgcolor="transparent", pad="0.2", nodesep="0.5", ranksep="0.32", '
