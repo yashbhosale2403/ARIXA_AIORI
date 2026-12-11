@@ -121,7 +121,7 @@ def _clock_findings(conn) -> list:
 def _get_case_context(conn, request=None):
     stats = database.stats(conn)
     detections = database.get_detections(conn)
-    checks = evidence.verify()
+    checks = evidence.verify(log=False)   # status only: a page view must not add custody lines
     all_ok = bool(checks and all(c["status"] == "OK" for c in checks))
 
     crit_high = sum(1 for d in detections if d.get("severity") in ("CRITICAL", "HIGH"))
@@ -1491,3 +1491,30 @@ def api_live_agent_help(request):
     """How to point a real server's agent at this ARIXA (the token is shown only to a logged-in analyst)."""
     return JsonResponse({"token": labctl.live_token(),
                          "ingest_url": request.build_absolute_uri("/api/live/ingest/")})
+
+
+@analyst_required
+def api_case_version(request):
+    """A cheap fingerprint of the case. The dashboard polls it and refreshes its panels only when it
+    changes (new live lines, new alerts, a clock fix, new evidence or custody entries)."""
+    conn = database.connect()
+    try:
+        ev = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM timeline_events").fetchone()
+        det = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM detections").fetchone()
+        gaps = conn.execute("SELECT COUNT(*) FROM parsing_gaps").fetchone()[0]
+    finally:
+        conn.close()
+
+    def stamp(path):
+        try:
+            st = path.stat()
+            return f"{st.st_size}.{st.st_mtime_ns}"
+        except OSError:
+            return "-"
+
+    parts = [ev[0], ev[1], det[0], det[1], gaps, stamp(config.CUSTODY_LOG_PATH),
+             stamp(config.MANIFEST_PATH), stamp(config.SOURCE_SETTINGS_PATH)]
+    streaming = [s["source"] for s in live.status()["sources"]
+                 if s.get("seconds_since_last") is not None and s["seconds_since_last"] < 30]
+    return JsonResponse({"version": "|".join(str(p) for p in parts), "events": ev[0],
+                         "detections": det[0], "streaming": streaming})

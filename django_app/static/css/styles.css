@@ -2176,3 +2176,20 @@ body {
   display: inline-flex; align-items: center; gap: 8px; text-decoration: none; margin-left: auto;
 }
 .nav-live:hover { background: var(--surface2); }
+
+/* Live refresh of the dashboard (app.js "Live refresh") */
+.chip.chip-live {
+  cursor: pointer; align-items: center; gap: 6px; font: inherit; font-size: 0.75rem; font-weight: 700;
+  color: #10B981; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.chip.chip-live .dot {
+  width: 7px; height: 7px; border-radius: 50%; background: #10B981; box-shadow: 0 0 6px #10B981;
+  animation: livePulse 1.6s ease-in-out infinite;
+}
+.chip.chip-live.paused { color: var(--muted); background: var(--surface2); border-color: var(--border); }
+@keyframes livePulse { 50% { opacity: 0.35; } }
+.live-flash { animation: liveFlash 1.4s ease-out; }
+@keyframes liveFlash { from { background-color: rgba(59, 130, 246, 0.16); } to { background-color: transparent; } }
+@media (prefers-reduced-motion: reduce) {
+  .chip.chip-live .dot, .live-flash { animation: none; }
+}

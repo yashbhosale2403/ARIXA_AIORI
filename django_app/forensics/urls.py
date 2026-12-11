@@ -22,6 +22,7 @@ urlpatterns = [
     path('live/', views.live_lab, name='live_lab'),
     path('api/live/ingest/', views.api_live_ingest, name='api_live_ingest'),
     path('api/live/updates/', views.api_live_updates, name='api_live_updates'),
+    path('api/case/version/', views.api_case_version, name='api_case_version'),
     path('api/live/agent/', views.api_live_agent_help, name='api_live_agent_help'),
     path('api/lab/<str:action>/', views.api_lab_control, name='api_lab_control'),
     path('export/<str:fmt>/', views.export_report, name='export_report'),

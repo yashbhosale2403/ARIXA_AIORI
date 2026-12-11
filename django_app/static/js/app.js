@@ -232,7 +232,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   // Fetch Timeline Events with Filters
-  function fetchTimelineEvents() {
+  function fetchTimelineEvents(quiet = false) {
     const params = new URLSearchParams();
     if (searchInput && searchInput.value.trim()) params.set("q", searchInput.value.trim());
     if (ipSelect && ipSelect.value) params.set("ip", ipSelect.value);
@@ -325,7 +325,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const tableBody = document.getElementById("timeline-table-body");
     const countSpan = document.getElementById("timeline-count");
-    if (tableBody) {
+    if (tableBody && !quiet) {
       tableBody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted)">Loading timeline events...</td></tr>';
     }
 
@@ -375,7 +375,7 @@ document.addEventListener("DOMContentLoaded", () => {
         tableBody.innerHTML = html;
 
         // Render Chart
-        renderTimelineChart(data.buckets);
+        renderTimelineChart(data.buckets, quiet);
       })
       .catch(err => {
         console.error("Error fetching timeline events:", err);
@@ -386,7 +386,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Chart Rendering
-  function renderTimelineChart(buckets) {
+  function renderTimelineChart(buckets, quiet = false) {
     const canvas = document.getElementById("timeline-chart");
     if (!canvas || !window.Chart) return;
 
@@ -406,6 +406,13 @@ document.addEventListener("DOMContentLoaded", () => {
     const gridColor = isLight ? "rgba(0,0,0,0.06)" : "rgba(255,255,255,0.06)";
     const textColor = isLight ? "#475569" : "#94A3B8";
 
+    if (window.timelineChart && quiet) {          // live refresh: new numbers, same chart, no animation
+      const ch = window.timelineChart;
+      ch.data.labels = labels;
+      [critical, high, warn, info].forEach((d, i) => { ch.data.datasets[i].data = d; });
+      ch.update("none");
+      return;
+    }
     if (window.timelineChart) {
       window.timelineChart.destroy();
     }
@@ -465,21 +472,35 @@ document.addEventListener("DOMContentLoaded", () => {
   // Interactive Threat Actor Attack Graph (Canvas with Drag & Drop stretching lines)
   let attackNetwork = null;
   let isPhysicsEnabled = true;
+  let graphNodes = null, graphEdges = null, lastGraphJson = "";
 
-  function renderInteractiveAttackGraph() {
+  function syncDataSet(ds, items) {
+    const keep = new Set(items.map(i => i.id));
+    ds.remove(ds.getIds().filter(id => !keep.has(id)));
+    ds.update(items);
+  }
+
+  function renderInteractiveAttackGraph(live = false) {
     const container = document.getElementById("attack-graph-canvas");
-    if (!container || !window.vis) return;
+    if (!container || !window.vis) return Promise.resolve();
 
-    fetch("/api/attack-graph-data/")
+    return fetch("/api/attack-graph-data/")
       .then(r => r.json())
       .then(data => {
+        // Stable edge ids (from->to), so a live refresh updates edges instead of duplicating them
+        const seenEdges = {};
+        (data.edges || []).forEach(e => {
+          const k = `${e.from}->${e.to}`;
+          seenEdges[k] = (seenEdges[k] || 0) + 1;
+          e.id = seenEdges[k] > 1 ? `${k}#${seenEdges[k]}` : k;
+        });
         if (!data.nodes || data.nodes.length === 0) {
+          if (attackNetwork) { attackNetwork.destroy(); attackNetwork = null; }
+          graphNodes = graphEdges = null;
+          lastGraphJson = "";
           container.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--muted);font-size:0.9rem">No attacker activity in current view.</div>';
           return;
         }
-
-        const nodes = new vis.DataSet(data.nodes);
-        const edges = new vis.DataSet(data.edges);
 
         const isLight = document.documentElement.getAttribute("data-theme") === "light";
         const edgeFontBg = isLight ? "#FFFFFF" : "#0F172A";
@@ -492,6 +513,22 @@ document.addEventListener("DOMContentLoaded", () => {
             e.font.color = edgeFontColor;
           }
         });
+
+        const graphJson = JSON.stringify([data.nodes, data.edges]);
+        if (live && attackNetwork && graphNodes) {
+          if (graphJson !== lastGraphJson) {        // only what changed; existing nodes keep their place
+            lastGraphJson = graphJson;
+            syncDataSet(graphNodes, data.nodes);
+            syncDataSet(graphEdges, data.edges);
+          }
+          return;
+        }
+        lastGraphJson = graphJson;
+
+        const nodes = new vis.DataSet(data.nodes);
+        const edges = new vis.DataSet(data.edges);
+        graphNodes = nodes;
+        graphEdges = edges;
 
         const options = {
           autoResize: true,
@@ -544,6 +581,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (attackNetwork) {
           attackNetwork.destroy();
         }
+        container.innerHTML = "";
 
         attackNetwork = new vis.Network(container, { nodes, edges }, options);
 
@@ -2038,6 +2076,120 @@ document.addEventListener("DOMContentLoaded", () => {
   // Initial render on page load
   renderInteractiveAttackGraph();
   fetchTimelineEvents();
+
+  // =========================================================================
+  // Live refresh: when the case changes (live log lines, new alerts, a clock fix, new evidence)
+  // the dashboard re-reads itself and swaps only the panels that changed. No page reload, so the
+  // open tab, filters, scroll position and graph layout all stay as they are.
+  // =========================================================================
+  const LIVE_REGIONS = [
+    "#chip-evidence-slot", "section.kpis", "#tab-overview .kc", "#tab-overview .table-detections tbody",
+    "#source-notes-list", "#detections-table-container tbody", "#detections-card-container",
+    "#evidence-integrity-banner", "#evidence-manifest-tbody", "#custody-log-tbody", "#tab-gaps",
+  ];
+  const LIVE_POLL_MS = 3000, LIVE_MIN_GAP_MS = 4000;
+  const hasCase = !!document.getElementById("tab-overview");
+  const liveChip = document.getElementById("chip-live");
+  const serverHtml = {};
+  let caseVersion = null, knownDetections = null, livePaused = false, liveBusy = false, lastRefresh = 0;
+  let lastStreaming = [];
+
+  if (hasCase) {
+    LIVE_REGIONS.forEach(sel => { const el = document.querySelector(sel); if (el) serverHtml[sel] = el.innerHTML; });
+  }
+
+  function syncSelect(cur, fresh) {
+    if (!cur || !fresh || cur.innerHTML === fresh.innerHTML) return;
+    const keep = cur.value;
+    cur.innerHTML = fresh.innerHTML;
+    if (keep && ![...cur.options].some(o => o.value === keep)) cur.add(new Option(keep, keep));
+    cur.value = keep;
+  }
+
+  function refreshDashboard() {
+    liveBusy = true;
+    return fetch(window.location.pathname, { credentials: "same-origin" })
+      .then(r => {
+        if (!r.ok || r.redirected) throw new Error(`dashboard answered ${r.status}`);
+        return r.text();
+      })
+      .then(html => {
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        if (!doc.getElementById("tab-overview")) { window.location.reload(); return; }   // case was wiped
+        LIVE_REGIONS.forEach(sel => {
+          const fresh = doc.querySelector(sel), cur = document.querySelector(sel);
+          if (!fresh || !cur || serverHtml[sel] === fresh.innerHTML) return;
+          serverHtml[sel] = fresh.innerHTML;
+          cur.innerHTML = fresh.innerHTML;
+          cur.classList.remove("live-flash");
+          void cur.offsetWidth;                      // restart the highlight animation
+          cur.classList.add("live-flash");
+        });
+        ["filter-ip", "filter-user", "filter-source"].forEach(id =>
+          syncSelect(document.getElementById(id), doc.getElementById(id)));
+        filterDetectionsLive();                      // keep the analyst's filters on the new rows
+        filterOverviewLive();
+        fetchTimelineEvents(true);
+        return renderInteractiveAttackGraph(true);
+      })
+      .finally(() => { liveBusy = false; lastRefresh = Date.now(); });
+  }
+
+  function renderLiveChip() {
+    if (!liveChip) return;
+    const streaming = lastStreaming.length;
+    if (!streaming && !livePaused) { liveChip.style.display = "none"; return; }
+    liveChip.style.display = "inline-flex";
+    liveChip.classList.toggle("paused", livePaused);
+    liveChip.innerHTML = livePaused
+      ? "&#10074;&#10074; Live paused &middot; click to resume"
+      : `<span class="dot"></span> LIVE &middot; ${streaming} source${streaming === 1 ? "" : "s"} streaming`;
+  }
+
+  if (liveChip) {
+    liveChip.addEventListener("click", () => {
+      livePaused = !livePaused;
+      renderLiveChip();
+      if (!livePaused) pollCase();
+    });
+  }
+
+  function analysisRunning() {
+    const overlay = document.getElementById("loading-overlay");
+    return overlay && overlay.style.display !== "none";
+  }
+
+  function pollCase() {
+    if (document.hidden || liveBusy) return;
+    fetch("/api/case/version/", { credentials: "same-origin" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(v => {
+        if (!v) return;
+        lastStreaming = v.streaming || [];
+        renderLiveChip();
+        if (caseVersion === null) { caseVersion = v.version; knownDetections = v.detections; return; }
+        if (v.version === caseVersion || livePaused || analysisRunning()) return;
+        if (!hasCase) {                              // empty start page: open the dashboard once data exists
+          const picked = document.getElementById("file-input");
+          if (v.events > 0 && !(picked && picked.files && picked.files.length)) window.location.reload();
+          return;
+        }
+        if (Date.now() - lastRefresh < LIVE_MIN_GAP_MS) return;   // at most one refresh every few seconds
+        const newAlerts = v.detections - knownDetections;
+        caseVersion = v.version;
+        knownDetections = v.detections;
+        refreshDashboard()
+          .then(() => {
+            if (newAlerts > 0) showForensicToast(`${newAlerts} new alert${newAlerts === 1 ? "" : "s"} from live logs`, "danger");
+          })
+          .catch(err => { caseVersion = null; console.warn("Live refresh:", err); });
+      })
+      .catch(() => {});
+  }
+
+  setInterval(pollCase, LIVE_POLL_MS);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollCase(); });
+  pollCase();
 });
 
 // Format AI Narrative with colorful highlights (Yellow IP, Red Users/Threats, Clickable Events)
@@ -2114,8 +2266,10 @@ function escapeHtml(str) {
 // Clock check (Parsing Gaps tab) and sealed case ZIP check (Evidence tab)
 // ---------------------------------------------------------------------------
 document.addEventListener("DOMContentLoaded", () => {
-  document.querySelectorAll(".clock-apply").forEach(btn => {
-    btn.addEventListener("click", () => {
+  document.addEventListener("click", ev => {
+    const btn = ev.target.closest(".clock-apply");
+    if (!btn || btn.disabled) return;
+    {
       const source = btn.dataset.source;
       btn.disabled = true;
       btn.textContent = "Re-reading evidence...";
@@ -2137,7 +2291,7 @@ document.addEventListener("DOMContentLoaded", () => {
           btn.textContent = "Apply";
           showForensicToast("Clock check: " + err.message, "danger");
         });
-    });
+    }
   });
 
   const form = document.getElementById("bundle-check-form");

@@ -268,11 +268,15 @@
           <a href="/logout/" class="btn-logout" title="Sign out of DFIR session" style="margin-left:4px;color:var(--muted);text-decoration:none;font-weight:600;font-size:0.7rem;padding:2px 6px;border-radius:4px;background:rgba(255,255,255,0.06);transition:all 0.2s" onmouseover="this.style.color='#EF4444'" onmouseout="this.style.color='var(--muted)'">&#x23FB; Sign Out</a>
         </div>
 
+        <span id="chip-evidence-slot" style="display:contents">
         {% if all_ok %}
           <span class="chip ok" id="chip-evidence" title="Chain of Custody verified: all evidence files match original SHA-256 hashes">&#10004; {{ checks|length }} evidence files intact</span>
         {% else %}
           <span class="chip bad" id="chip-evidence" title="Forensic Integrity Alert: An evidence file on disk was modified or tampered with!">&#9888; TAMPER DETECTED</span>
         {% endif %}
+        </span>
+
+        <button type="button" class="chip chip-live" id="chip-live" style="display:none" title="The dashboard updates by itself as live logs arrive. Click to pause or resume."></button>
 
         <span class="chip" id="chip-time" title="Live UTC Forensic Clock (Ticking every second)">
           <span class="clock-icon">&#128337;</span>
@@ -426,6 +430,7 @@
 
       <!-- Sources Section -->
       <div class="section" style="margin-top:24px">Sources &amp; Normalisation Notes</div>
+      <div id="source-notes-list">
       {% for src, notes in source_notes.items %}
         <div class="src">
           <div class="name">{{ src }}</div>
@@ -434,6 +439,7 @@
           {% endfor %}
         </div>
       {% endfor %}
+      </div>
     </div>
 
     <!-- =========================================================================
