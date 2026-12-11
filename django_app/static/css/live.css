@@ -51,6 +51,31 @@
 .seg-btn.active { background: var(--accent); color: #fff; }
 
 .lanes { position: relative; width: 100%; min-height: 60px; }
+.lanes { cursor: grab; user-select: none; touch-action: pan-y; }
+.lanes.dragging { cursor: grabbing; }
+.lanes .axis.date { font-weight: 700; fill: var(--text); }
+.tl-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 2px 0 10px; }
+.tl-btn { background: var(--surface2); color: var(--muted); border: 0; padding: 6px 11px; font-weight: 600; font-size: 0.76rem; cursor: pointer; }
+.tl-btn + .tl-btn { border-left: 1px solid var(--border); }
+.tl-btn.active { background: var(--accent); color: #fff; }
+.tl-follow, .tl-zoom button { background: var(--surface2); color: var(--muted); border: 1px solid var(--border); border-radius: 9px;
+  padding: 6px 11px; font-weight: 600; font-size: 0.76rem; cursor: pointer; }
+.tl-follow.on { color: var(--ok-fg); border-color: var(--ok-fg); }
+.tl-zoom { display: inline-flex; gap: 4px; }
+.tl-zoom button { width: 32px; padding: 4px 0; font-size: 1rem; line-height: 1.2; }
+.tl-date { display: inline-flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--muted); font-weight: 600; }
+.tl-date input { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; font: inherit; font-weight: 500; }
+.tl-zone { font-size: 0.72rem; color: var(--muted); }
+.tl-status { margin: 6px 0 0; }
+.lanes-overview { margin-top: 4px; cursor: crosshair; user-select: none; touch-action: none; }
+.lanes-overview svg { display: block; width: 100%; }
+.lanes-overview .ov-bg { fill: var(--surface2); }
+.lanes-overview .ov-bar { fill: var(--muted); opacity: 0.5; }
+.lanes-overview .ov-bar.flag { fill: #EF4444; opacity: 0.85; }
+.lanes-overview .ov-brush { fill: var(--accent); fill-opacity: 0.16; stroke: var(--accent); stroke-width: 1.5; cursor: grab; }
+.lanes-overview.dragging, .lanes-overview.dragging .ov-brush { cursor: grabbing; }
+.lanes-overview .ov-title { font-size: 11px; font-weight: 700; fill: var(--text); }
+.lanes-overview .ov-label { font-size: 10px; fill: var(--muted); }
 .lanes svg { display: block; width: 100%; }
 .lanes .lane-label { font-size: 12px; font-weight: 700; fill: var(--text); }
 .lanes .lane-sub { font-size: 10px; fill: var(--muted); }

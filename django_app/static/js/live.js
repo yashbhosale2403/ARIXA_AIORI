@@ -182,45 +182,141 @@
     }
   }
 
+  // ---------------------------------------------------------------- timeline window
+  // The lanes show one time window. It follows the newest line by default; presets, the date
+  // boxes, zoom, dragging and the overview strip below all move it.
+  const MIN_SPAN = 10e3, MAX_SPAN = 3 * 365 * 86400e3;
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const tl = { range: 900e3, follow: true, win: null, ext: null, geo: null, ov: null, drag: null };
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+  const day = (t) => { const d = new Date(t); return `${MONTHS[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2, "0")}`; };
+  const stamp = (t) => `${day(t)} ${new Date(t).toISOString().slice(11, 19)}`;
+
+  function windowFor(ext) {
+    if (!tl.follow && tl.win) return tl.win;
+    if (tl.range === "all") {
+      const w = Math.max(ext[1] - ext[0], 60e3), pad = w * 0.03;
+      return [ext[0] - pad, ext[0] + w + pad];
+    }
+    const t1 = ext[1] + tl.range * 0.04;
+    return [t1 - tl.range, t1];
+  }
+
+  // resume: a drag or scroll that reaches the newest line goes back to following it.
+  // keepData: never leave the window with no data at all in it (not for dates typed by hand).
+  function setWindow(t0, t1, { resume = false, keepData = true } = {}) {
+    const w = clamp(t1 - t0, MIN_SPAN, MAX_SPAN);
+    t1 = t0 + w;
+    const ext = tl.ext;
+    if (ext && keepData) {
+      if (t1 < ext[0] + w * 0.1) { t1 = ext[0] + w * 0.1; t0 = t1 - w; }
+      if (t0 > ext[1] - w * 0.1) { t0 = ext[1] - w * 0.1; t1 = t0 + w; }
+    }
+    tl.win = [t0, t1];
+    tl.follow = false;
+    if (resume && ext && t1 >= ext[1] + w * 0.03) { tl.follow = true; tl.range = w; }
+    scheduleLanes();
+  }
+
+  function zoomAt(at, factor, fromButton) {
+    const [t0, t1] = tl.win;
+    const w = clamp((t1 - t0) * factor, MIN_SPAN, MAX_SPAN);
+    if (fromButton && tl.follow) { tl.range = w; scheduleLanes(); return; }
+    const r = (at - t0) / (t1 - t0);
+    setWindow(at - r * w, at - r * w + w, { resume: fromButton });
+  }
+
+  let lanesQueued = false;
+  function scheduleLanes() {
+    if (lanesQueued || !state.data) return;
+    lanesQueued = true;
+    requestAnimationFrame(() => { lanesQueued = false; renderLanes(); });
+  }
+
+  // Tick spacing: the smallest step that keeps labels about 95 px apart, from seconds to years.
+  const STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200,
+    86400, 2 * 86400, 7 * 86400, 14 * 86400, 30 * 86400, 91 * 86400, 365 * 86400].map((s) => s * 1000);
+  function niceStep(span, px) {
+    const most = Math.max(2, Math.floor(px / 95));
+    return STEPS.find((s) => span / s <= most) || STEPS[STEPS.length - 1];
+  }
+  // Two label rows: the time, and the date under the first tick and wherever the day changes.
+  function tickLabel(t, step, prev) {
+    const iso = new Date(t).toISOString();
+    if (step >= 86400e3) {
+      const newYear = prev == null || iso.slice(0, 4) !== new Date(prev).toISOString().slice(0, 4);
+      return [day(t), newYear ? iso.slice(0, 4) : ""];
+    }
+    const time = step < 60e3 ? iso.slice(11, 19) : iso.slice(11, 16);
+    const newDay = prev == null || iso.slice(0, 10) !== new Date(prev).toISOString().slice(0, 10);
+    return [time, newDay ? day(t) + (prev == null ? " " + iso.slice(0, 4) : "") : ""];
+  }
+
   function renderLanes() {
     const wrap = $("lanes");
-    const W = Math.max(wrap.clientWidth, 600), LEFT = 130, RIGHT = 16, TOP = 8, LANE = 52, AXIS = 24;
+    const W = Math.max(wrap.clientWidth, 600), LEFT = 150, RIGHT = 16, TOP = 8, LANE = 52, AXIS = 36;
+    const PW = W - LEFT - RIGHT;
     const hs = hosts();
     const evs = state.events.filter((e) => !Number.isNaN(timeOf(e)));
+    const zone = state.mode === "utc" ? "UTC" : "as written";
     $("time-note").textContent = state.mode === "utc"
       ? "Every line converted to UTC with its server's time zone and clock fix. Cross-server order is now real."
       : "Each line placed at the clock text its server wrote (local time, no zone, wrong clock included). This is what reading the raw files side by side gives you.";
+    $("tl-zone").textContent = state.mode === "utc" ? "times in UTC" : "times as written";
+    document.querySelectorAll(".tl-btn").forEach((b) => b.classList.toggle("active", tl.follow && String(tl.range) === b.dataset.range));
+    const fb = $("tl-follow");
+    fb.classList.toggle("on", tl.follow);
+    fb.textContent = tl.follow ? "● Following newest" : "▶ Follow newest";
     if (!evs.length || !hs.length) {
       wrap.innerHTML = `<svg height="70"><text class="empty" x="12" y="38">No events yet. Start the lab and the lines appear here as they are written.</text></svg>`;
-      state.points = [];
+      $("lanes-overview").innerHTML = ""; $("tl-status").textContent = "";
+      state.points = []; tl.geo = tl.ov = null; tl.ext = null;
       return;
     }
-    let t0 = Infinity, t1 = -Infinity;
-    for (const e of evs) { const t = timeOf(e); if (t < t0) t0 = t; if (t > t1) t1 = t; }
-    if (t1 - t0 < 60000) { t1 = t0 + 60000; }
-    const pad = (t1 - t0) * 0.03; t0 -= pad; t1 += pad;
+    let e0 = Infinity, e1 = -Infinity;
+    for (const e of evs) { const t = timeOf(e); if (t < e0) e0 = t; if (t > e1) e1 = t; }
+    tl.ext = [e0, e1];
+    const [t0, t1] = windowFor(tl.ext);
+    tl.win = [t0, t1];
+    tl.geo = { LEFT, PW, W };
     const H = TOP + hs.length * LANE + AXIS;
-    const x = (t) => LEFT + ((t - t0) / (t1 - t0)) * (W - LEFT - RIGHT);
+    const x = (t) => LEFT + ((t - t0) / (t1 - t0)) * PW;
     const lane = Object.fromEntries(hs.map((h, i) => [h, i]));
     const tz = {};
     for (const s of state.data.live.sources) tz[s.host] = s.timezone;
-    const parts = [`<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Events per server over time">`];
+    const parts = [`<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Events per server over time">`,
+      `<defs><clipPath id="lane-clip"><rect x="${LEFT}" y="0" width="${PW}" height="${H}"/></clipPath></defs>`];
     hs.forEach((h, i) => {
       const y = TOP + i * LANE;
-      parts.push(`<rect class="lane-bg" x="${LEFT}" y="${y + 4}" width="${W - LEFT - RIGHT}" height="${LANE - 8}" rx="6"/>`,
-        `<text class="lane-label" x="8" y="${y + LANE / 2}">${esc(h)}</text>`,
+      const label = h.length > 19 ? h.slice(0, 18) + "…" : h;
+      parts.push(`<rect class="lane-bg" x="${LEFT}" y="${y + 4}" width="${PW}" height="${LANE - 8}" rx="6"/>`,
+        `<text class="lane-label" x="8" y="${y + LANE / 2}"><title>${esc(h)}</title>${esc(label)}</text>`,
         `<text class="lane-sub" x="8" y="${y + LANE / 2 + 14}">${esc(tz[h] || "")}</text>`);
     });
-    const span = t1 - t0, step = niceStep(span / 6);
+    const step = niceStep(t1 - t0, PW);
+    let prev = null;
     for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
       const xx = x(t);
-      parts.push(`<line class="grid" x1="${xx}" x2="${xx}" y1="${TOP}" y2="${H - AXIS + 2}"/>`,
-        `<text class="axis" x="${xx}" y="${H - 8}" text-anchor="middle">${hms(t, span > 20 * 3600e3)}</text>`);
+      parts.push(`<line class="grid" x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${TOP}" y2="${H - AXIS + 2}"/>`);
+      if (xx > W - RIGHT - 18) continue;      // a label cut off by the right edge helps nobody
+      const [a, b] = tickLabel(t, step, prev);
+      prev = t;
+      parts.push(`<text class="axis" x="${xx.toFixed(1)}" y="${H - AXIS + 15}" text-anchor="middle">${a}</text>`);
+      if (b) parts.push(`<text class="axis date" x="${xx.toFixed(1)}" y="${H - AXIS + 28}" text-anchor="middle">${b}</text>`);
     }
+    parts.push(`<text class="axis" x="8" y="${H - AXIS + 15}">${zone}</text>`, `<g clip-path="url(#lane-clip)">`);
     state.points = [];
-    const sorted = evs.slice().sort((a, b) => (state.flagged.has(a.id) - state.flagged.has(b.id)) || (SEV_RANK[b.severity] - SEV_RANK[a.severity]));
-    for (const e of sorted) {
-      if (!(e.host in lane)) continue;
+    const margin = (t1 - t0) * (8 / PW);
+    let before = 0, after = 0;
+    const shown = [];
+    for (const e of evs) {
+      const t = timeOf(e);
+      if (t < t0 - margin) before++;
+      else if (t > t1 + margin) after++;
+      else if (e.host in lane) shown.push(e);
+    }
+    shown.sort((a, b) => (state.flagged.has(a.id) - state.flagged.has(b.id)) || (SEV_RANK[b.severity] - SEV_RANK[a.severity]));
+    for (const e of shown) {
       const cx = x(timeOf(e)), cy = TOP + lane[e.host] * LANE + LANE / 2 - 4;
       const flag = state.flagged.has(e.id);
       const r = flag ? 6.5 : (e.severity === "INFO" ? 3.5 : 5);
@@ -228,13 +324,49 @@
         `${!flag && e.severity === "INFO" ? ' fill-opacity="0.55"' : ""}/>`);
       state.points.push({ x: cx, y: cy, e });
     }
-    parts.push(`<text class="axis" x="${LEFT}" y="${H - 8}" text-anchor="start" dx="-${LEFT - 8}">${state.mode === "utc" ? "UTC" : "as written"}</text></svg>`);
+    parts.push(`</g></svg>`);
     wrap.innerHTML = parts.join("");
+
+    for (const [id, t] of [["tl-from", t0], ["tl-to", t1]]) {
+      const box = $(id);
+      if (document.activeElement !== box) box.value = new Date(t).toISOString().slice(0, 19);
+    }
+    $("tl-status").textContent = `Showing ${stamp(t0)} → ${stamp(t1)} (${zone}) · ${shown.length.toLocaleString()} of ` +
+      `${evs.length.toLocaleString()} events` + (before ? ` · ◀ ${before.toLocaleString()} earlier` : "") +
+      (after ? ` · ${after.toLocaleString()} later ▶` : "") + ". Drag the lanes to scroll, Ctrl + wheel to zoom.";
+    renderOverview(evs, LEFT, RIGHT, W);
   }
 
-  function niceStep(raw) {
-    const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].map((s) => s * 1000);
-    return steps.find((s) => s >= raw) || 86400e3;
+  // The whole recording in one strip, with the shown window as a box you can drag.
+  function renderOverview(evs, LEFT, RIGHT, W) {
+    const PW = W - LEFT - RIGHT, H = 44, TOP = 4, BH = 34;
+    const span = Math.max(tl.ext[1] - tl.ext[0], 60e3), pad = span * 0.01;
+    const e0 = tl.ext[0] - pad, e1 = tl.ext[0] + span + pad;
+    const ox = (t) => LEFT + ((t - e0) / (e1 - e0)) * PW;
+    const bins = Math.max(20, Math.floor(PW / 3));
+    const counts = new Array(bins).fill(0), flags = new Array(bins).fill(0);
+    for (const e of evs) {
+      const i = clamp(Math.floor(((timeOf(e) - e0) / (e1 - e0)) * bins), 0, bins - 1);
+      counts[i]++;
+      if (state.flagged.has(e.id)) flags[i]++;
+    }
+    const most = Math.max(...counts), bw = PW / bins;
+    const parts = [`<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Whole recording; the box is the part shown above">`,
+      `<rect class="ov-bg" x="${LEFT}" y="${TOP}" width="${PW}" height="${BH}" rx="6"/>`,
+      `<text class="ov-title" x="8" y="${TOP + 14}">Whole recording</text>`,
+      `<text class="ov-label" x="8" y="${TOP + 28}">${day(tl.ext[0])} – ${day(tl.ext[1])}</text>`];
+    counts.forEach((c, i) => {
+      if (!c) return;
+      // Log scale with a floor, so a handful of old lines next to a busy live stream still shows.
+      const h = Math.max(6, (Math.log1p(c) / Math.log1p(most)) * (BH - 6));
+      const bx = Math.min(LEFT + i * bw, LEFT + PW - 3);
+      parts.push(`<rect class="ov-bar${flags[i] ? " flag" : ""}" x="${bx.toFixed(1)}" y="${(TOP + BH - 3 - h).toFixed(1)}" width="${Math.max(bw - 0.6, 3).toFixed(1)}" height="${h.toFixed(1)}" rx="1"><title>${c} event${c > 1 ? "s" : ""}, ${day(e0 + (i / bins) * (e1 - e0))}</title></rect>`);
+    });
+    let b0 = clamp(ox(tl.win[0]), LEFT, LEFT + PW), b1 = clamp(ox(tl.win[1]), LEFT, LEFT + PW);
+    if (b1 - b0 < 8) { const c = (b0 + b1) / 2; b0 = clamp(c - 4, LEFT, LEFT + PW - 8); b1 = b0 + 8; }
+    parts.push(`<rect class="ov-brush" x="${b0.toFixed(1)}" y="${TOP}" width="${(b1 - b0).toFixed(1)}" height="${BH}" rx="4"/></svg>`);
+    $("lanes-overview").innerHTML = parts.join("");
+    tl.ov = { e0, e1, LEFT, PW, b0, b1 };
   }
 
   function renderPath() {
@@ -319,10 +451,125 @@
     }
   });
 
+  // ---------------------------------------------------------------- timeline controls
+  function svgPoint(holder, ev) {
+    const svg = holder.querySelector("svg");
+    if (!svg) return null;
+    const box = svg.getBoundingClientRect();
+    const s = (svg.viewBox.baseVal.width || box.width) / box.width;
+    return { x: (ev.clientX - box.left) * s, y: (ev.clientY - box.top) * s, perPx: s };
+  }
+
+  document.addEventListener("click", (ev) => {
+    const preset = ev.target.closest(".tl-btn");
+    if (preset) {
+      tl.range = preset.dataset.range === "all" ? "all" : +preset.dataset.range;
+      tl.follow = true;
+      scheduleLanes();
+    } else if (ev.target.id === "tl-follow") {
+      if (!tl.follow && tl.win) tl.range = tl.win[1] - tl.win[0];
+      tl.follow = !tl.follow;
+      scheduleLanes();
+    } else if ((ev.target.id === "tl-zoom-in" || ev.target.id === "tl-zoom-out") && tl.win) {
+      zoomAt((tl.win[0] + tl.win[1]) / 2, ev.target.id === "tl-zoom-in" ? 0.5 : 2, true);
+    }
+  });
+
+  for (const id of ["tl-from", "tl-to"]) {
+    $(id).addEventListener("change", () => {
+      const a = Date.parse($("tl-from").value + "Z"), b = Date.parse($("tl-to").value + "Z");
+      if (Number.isNaN(a) || Number.isNaN(b) || b <= a) {
+        $("tl-status").textContent = "Pick a 'From' time before the 'To' time.";
+        return;
+      }
+      setWindow(a, b, { keepData: false });
+    });
+  }
+
+  const lanesEl = $("lanes"), ovEl = $("lanes-overview");
+  lanesEl.addEventListener("pointerdown", (ev) => {
+    const p = svgPoint(lanesEl, ev);
+    if (ev.button !== 0 || !p || !tl.geo || p.x < tl.geo.LEFT) return;
+    tl.drag = { kind: "pan", x: ev.clientX, win: tl.win.slice(), perPx: p.perPx * (tl.win[1] - tl.win[0]) / tl.geo.PW };
+    lanesEl.setPointerCapture(ev.pointerId);
+    lanesEl.classList.add("dragging");
+    $("tip").style.display = "none";
+    ev.preventDefault();
+  });
+  lanesEl.addEventListener("pointermove", (ev) => {
+    const d = tl.drag;
+    if (!d || d.kind !== "pan") return;
+    const dt = -(ev.clientX - d.x) * d.perPx;
+    if (Math.abs(ev.clientX - d.x) > 2) setWindow(d.win[0] + dt, d.win[1] + dt, { resume: true });
+  });
+  const endDrag = () => { tl.drag = null; lanesEl.classList.remove("dragging"); };
+  lanesEl.addEventListener("pointerup", endDrag);
+  lanesEl.addEventListener("pointercancel", endDrag);
+  lanesEl.addEventListener("dblclick", (ev) => {
+    const p = svgPoint(lanesEl, ev);
+    if (!p || !tl.geo || p.x < tl.geo.LEFT) return;
+    zoomAt(tl.win[0] + ((p.x - tl.geo.LEFT) / tl.geo.PW) * (tl.win[1] - tl.win[0]), ev.shiftKey ? 2 : 0.5, false);
+  });
+  // Ctrl + wheel (or a touchpad pinch) zooms at the pointer; Shift + wheel or a sideways swipe scrolls.
+  // A plain wheel still scrolls the page.
+  lanesEl.addEventListener("wheel", (ev) => {
+    const p = svgPoint(lanesEl, ev);
+    if (!p || !tl.geo || p.x < tl.geo.LEFT) return;
+    const [t0, t1] = tl.win, w = t1 - t0;
+    const unit = ev.deltaMode === 1 ? 33 : 1;
+    if (ev.ctrlKey || ev.metaKey) {
+      ev.preventDefault();
+      zoomAt(t0 + ((p.x - tl.geo.LEFT) / tl.geo.PW) * w, Math.exp(clamp(ev.deltaY * unit, -300, 300) * 0.002), false);
+    } else if (ev.shiftKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) {
+      ev.preventDefault();
+      const dt = ((ev.shiftKey && !ev.deltaX ? ev.deltaY : ev.deltaX) * unit / tl.geo.PW) * w;
+      setWindow(t0 + dt, t1 + dt, { resume: true });
+    }
+  }, { passive: false });
+
+  function ovTime(ev) {
+    const p = svgPoint(ovEl, ev), o = tl.ov;
+    if (!p || !o) return null;
+    return { x: p.x, t: o.e0 + ((p.x - o.LEFT) / o.PW) * (o.e1 - o.e0) };
+  }
+  ovEl.addEventListener("pointerdown", (ev) => {
+    const at = ovTime(ev), o = tl.ov;
+    if (ev.button !== 0 || !at || at.x < o.LEFT - 4) return;
+    tl.drag = at.x >= o.b0 - 3 && at.x <= o.b1 + 3
+      ? { kind: "ov-pan", t: at.t, win: tl.win.slice() }
+      : { kind: "ov-pick", x: at.x, t: at.t, moved: false };
+    ovEl.setPointerCapture(ev.pointerId);
+    ovEl.classList.add("dragging");
+    ev.preventDefault();
+  });
+  ovEl.addEventListener("pointermove", (ev) => {
+    const d = tl.drag, at = ovTime(ev);
+    if (!d || !at) return;
+    if (d.kind === "ov-pan") {
+      const dt = at.t - d.t;
+      setWindow(d.win[0] + dt, d.win[1] + dt, { resume: true });
+    } else if (d.kind === "ov-pick" && (d.moved || Math.abs(at.x - d.x) > 4)) {
+      d.moved = true;
+      setWindow(Math.min(d.t, at.t), Math.max(d.t, at.t));
+    }
+  });
+  const endOv = (ev) => {
+    const d = tl.drag, at = ovTime(ev);
+    tl.drag = null;
+    ovEl.classList.remove("dragging");
+    if (d && d.kind === "ov-pick" && !d.moved && at) {   // a click: centre the window there
+      const w = tl.win[1] - tl.win[0];
+      setWindow(at.t - w / 2, at.t + w / 2, { resume: true });
+    }
+  };
+  ovEl.addEventListener("pointerup", endOv);
+  ovEl.addEventListener("pointercancel", () => { tl.drag = null; ovEl.classList.remove("dragging"); });
+
   // Hover tooltip on the lanes: nearest dot within 10 px.
   $("lanes").addEventListener("mousemove", (ev) => {
     const svg = $("lanes").querySelector("svg");
     const tip = $("tip");
+    if (tl.drag) return;
     if (!svg || !state.points.length) { tip.style.display = "none"; return; }
     const box = svg.getBoundingClientRect();
     const scale = (svg.viewBox.baseVal.width || box.width) / box.width;

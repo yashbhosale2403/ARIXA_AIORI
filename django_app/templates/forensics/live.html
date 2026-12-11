@@ -68,7 +68,26 @@
         <button class="seg-btn active" data-mode="utc" role="tab">Corrected (UTC)</button>
       </div>
     </div>
+    <div class="tl-bar">
+      <div class="seg" role="group" aria-label="How much time to show">
+        <button type="button" class="tl-btn" data-range="300000">5 min</button>
+        <button type="button" class="tl-btn active" data-range="900000">15 min</button>
+        <button type="button" class="tl-btn" data-range="3600000">1 h</button>
+        <button type="button" class="tl-btn" data-range="86400000">24 h</button>
+        <button type="button" class="tl-btn" data-range="all">All</button>
+      </div>
+      <button type="button" class="tl-follow on" id="tl-follow" title="Keep the newest lines in view as they arrive">&#9679; Following newest</button>
+      <div class="tl-zoom">
+        <button type="button" id="tl-zoom-out" title="Zoom out (or Ctrl + wheel on the lanes)" aria-label="Zoom out">&minus;</button>
+        <button type="button" id="tl-zoom-in" title="Zoom in (or Ctrl + wheel, or double-click the lanes)" aria-label="Zoom in">+</button>
+      </div>
+      <label class="tl-date">From <input type="datetime-local" id="tl-from" step="1"></label>
+      <label class="tl-date">To <input type="datetime-local" id="tl-to" step="1"></label>
+      <span class="tl-zone" id="tl-zone">times in UTC</span>
+    </div>
     <div id="lanes" class="lanes"></div>
+    <div id="lanes-overview" class="lanes-overview" title="The whole recording. Drag the box to scroll, drag anywhere else to pick a range, click to jump there."></div>
+    <p class="live-note tl-status" id="tl-status"></p>
     <div class="lanes-legend">
       <span><i class="dot sev-CRITICAL"></i>Critical</span><span><i class="dot sev-HIGH"></i>High</span>
       <span><i class="dot sev-WARN"></i>Warn</span><span><i class="dot sev-INFO"></i>Info</span>
