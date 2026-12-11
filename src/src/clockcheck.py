@@ -38,7 +38,10 @@ TOLERANCE = 2.0         # applied skew within this many seconds of the evidence 
 # (pattern, tool, how the correction was made)
 #   "step": the clock jumped at that line, so lines AFTER it are already right
 #   "slew": the clock was sped up / slowed down from that line on, so lines just after it are partly off
+#   "measure": checked only, not corrected (chronyd -Q), so lines before AND after it have the error
 SYNC_PATTERNS = [
+    # chronyd -Q (check only): measured, NOT corrected, so every line of the file has this error
+    (re.compile(r"System clock wrong by (?P<n>[+-]?\d+(?:\.\d+)?) seconds \(ignored\)"), "chronyd", "measure"),
     (re.compile(r"System clock wrong by (?P<n>[+-]?\d+(?:\.\d+)?) seconds"), "chronyd", "slew"),
     (re.compile(r"System clock was stepped by (?P<n>[+-]?\d+(?:\.\d+)?) seconds"), "chronyd", "step"),
     (re.compile(r"\btime reset (?P<n>[+-]?\d+(?:\.\d+)?) ?s\b"), "ntpd", "step"),
@@ -226,9 +229,15 @@ def check(conn, settings: dict) -> list[dict]:
         later = conn.execute("SELECT COUNT(*) FROM timeline_events WHERE source_file = ? AND "
                              "(timestamp_utc > ? OR (timestamp_utc = ? AND id > ?))",
                              (source, first["utc"], first["utc"], first["id"])).fetchone()[0]
-        why = (f"{first['tool']} on this server measured its own clock {abs(n):.3f} s "
-               f"{'slow' if n > 0 else 'fast'}, so {n:+.0f} s must be added to the times it wrote before "
-               f"that line.")
+        if first["how"] == "measure":
+            why = (f"{first['tool']} checked this server's clock against a time server and found it "
+                   f"{abs(n):.3f} s {'slow' if n > 0 else 'fast'} without correcting it, so {n:+.0f} s must "
+                   f"be added to every time this server wrote.")
+            later = 0
+        else:
+            why = (f"{first['tool']} on this server measured its own clock {abs(n):.3f} s "
+                   f"{'slow' if n > 0 else 'fast'}, so {n:+.0f} s must be added to the times it wrote before "
+                   f"that line.")
         if later:
             why += (f" {later} line(s) come after it and were written with the clock already "
                     f"{'stepped' if first['how'] == 'step' else 'being corrected'}: a skew for the whole "

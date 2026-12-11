@@ -1,0 +1,2 @@
+# Files run inside Linux containers: keep Unix line endings on every checkout.
+* text=auto eol=lf

@@ -72,7 +72,8 @@ AUTH_MESSAGES = [
     ("invalid_user", "WARN",
      re.compile(r"Invalid user (?P<user>\S+) from (?P<ip>\S+)")),
     ("sudo", "WARN",
-     re.compile(r"^\s*(?P<user>\S+) : TTY=\S+ ; PWD=\S+ ; USER=(?P<target>\S+) ; COMMAND=(?P<cmd>.+)$")),
+     re.compile(r"^\s*(?P<user>\S+) : (?:TTY=\S+ ; )?PWD=[^;]*? ; USER=(?P<target>\S+) ; "
+                r"(?:[A-Z]+=[^;]*? ; )*COMMAND=(?P<cmd>.+)$")),   # no TTY= when run without a terminal
     ("disconnect", "INFO",
      re.compile(r"Disconnected from user (?P<user>\S+) (?P<ip>\S+)")),
     ("session_open", "INFO",

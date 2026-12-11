@@ -2168,3 +2168,11 @@ body {
   gap: 4px;
 }
 
+
+/* Link to the Live Lab page, styled like a nav tab */
+.nav-live {
+  min-height: 46px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--border);
+  color: var(--text); font-size: 0.92rem; font-weight: 600; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 8px; text-decoration: none; margin-left: auto;
+}
+.nav-live:hover { background: var(--surface2); }

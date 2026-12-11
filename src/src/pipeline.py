@@ -86,6 +86,8 @@ def reparse_source(source: str, skew_seconds: int, reason: str = "") -> dict:
     if source not in saved:
         raise KeyError(f"{source} is not in the current timeline")
     s = saved[source]
+    if s.get("live"):
+        return _reparse_live(source, s, skew_seconds, reason)
     entry = next((e for e in evidence.load_manifest() if e["evidence_file"] == s["evidence_file"]), None)
     if entry is None:
         raise KeyError(f"no evidence copy recorded for {source}")
@@ -117,6 +119,36 @@ def reparse_source(source: str, skew_seconds: int, reason: str = "") -> dict:
             "old_skew": old, "new_skew": int(skew_seconds)}
 
 
+def _reparse_live(source: str, s: dict, skew_seconds: int, reason: str) -> dict:
+    """reparse_source for a streamed source: every sealed segment is checked and read again."""
+    from src import live
+    live.seal_all()                              # the open segment becomes evidence first
+    old = s.get("skew_seconds", 0) or 0
+    live.set_skew(source, skew_seconds)          # later batches use the new correction too
+    state = live._sources()[source]
+    settings = live._settings_for_parse(state)
+    gaps = []
+    notes = {f"clock skew changed from {old:+} s to {int(skew_seconds):+} s by the analyst"
+             + (f" ({reason})" if reason else ""), parsers.HOST_NOTE + state["host"]}
+    conn = database.connect()
+    with live.LOCK:                              # no live batch may land between delete and re-insert
+        count = database.replace_source(conn, source, live.reparse_events(source, settings, gaps, notes),
+                                        gaps, notes)
+        live._remember(source, state)
+    detections = detect.run_detections(conn)
+    write_gaps_file(conn)
+    if config.AI_SUMMARY_PATH.exists():
+        config.AI_SUMMARY_PATH.unlink()
+    hashes = {e["evidence_file"]: e["sha256"] for e in evidence.load_manifest()}
+    evidence.log_custody("SKEW_APPLIED", {"source": source, "live": True,
+                                          "segments": [hashes.get(n) for n in state["segments"]],
+                                          "old_skew_seconds": old, "new_skew_seconds": int(skew_seconds),
+                                          "reason": reason, "events": count, "detections": len(detections)})
+    conn.close()
+    return {"source": source, "events": count, "gaps": len(gaps), "detections": len(detections),
+            "old_skew": old, "new_skew": int(skew_seconds)}
+
+
 def reset_outputs() -> None:
     """Start a fresh timeline (evidence/ and the custody log are kept on purpose)."""
     # Empty the tables rather than deleting the file: on Windows the file cannot be
@@ -127,6 +159,8 @@ def reset_outputs() -> None:
     for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH, config.SOURCE_SETTINGS_PATH):
         if path.exists():
             path.unlink()
+    from src import live
+    live.reset()
 
 
 def delete_session() -> dict:
@@ -154,6 +188,8 @@ def delete_session() -> dict:
         config.MANIFEST_PATH.unlink()
     shutil.rmtree(config.UPLOADS_DIR, ignore_errors=True)   # copies of files dropped in the dashboard
 
+    from src import live
+    live.reset()
     evidence.log_custody("SESSION_DELETED", {"evidence_copies_removed": removed})
     return {"evidence_removed": len(removed)}
 

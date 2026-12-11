@@ -66,8 +66,12 @@ def connect(db_path=None) -> sqlite3.Connection:
     path = db_path or config.DB_PATH
     if str(path) != ":memory:":
         config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=30)
     conn.row_factory = sqlite3.Row           # rows behave like dicts: row["username"]
+    if str(path) != ":memory:":
+        # WAL lets the dashboard read while the live worker writes; wait instead of failing on a lock.
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
     return conn
 
@@ -112,6 +116,34 @@ def replace_source(conn, source_file: str, events, gaps: list, notes) -> int:
             [(g["source_file"], g["line_number"], g["reason"], g["raw_line"]) for g in gaps])
         conn.executemany("INSERT INTO source_notes (source_file, note) VALUES (?,?)",
                          [(source_file, n) for n in sorted(set(notes))])
+    return count
+
+
+def append_source(conn, source_file: str, events, gaps: list, notes) -> int:
+    """
+    Add more events to a source without removing what is stored (live sources grow batch by
+    batch). Notes already recorded for the source are not repeated. Returns the event count.
+    """
+    count = 0
+
+    def rows():
+        nonlocal count
+        for e in events:
+            count += 1
+            yield (e["timestamp_utc"], e["source_file"], e["log_format"], e["source_ip"],
+                   e["username"], e["severity"], e["event_summary"], e["raw_log"])
+
+    with conn:
+        conn.executemany(
+            "INSERT INTO timeline_events (timestamp_utc, source_file, log_format, source_ip, "
+            "username, severity, event_summary, raw_log) VALUES (?,?,?,?,?,?,?,?)", rows())
+        conn.executemany(
+            "INSERT INTO parsing_gaps (source_file, line_number, reason, raw_line) VALUES (?,?,?,?)",
+            [(g["source_file"], g["line_number"], g["reason"], g["raw_line"]) for g in gaps])
+        known = {r[0] for r in conn.execute("SELECT note FROM source_notes WHERE source_file = ?",
+                                            (source_file,))}
+        conn.executemany("INSERT INTO source_notes (source_file, note) VALUES (?,?)",
+                         [(source_file, n) for n in sorted(set(notes) - known)])
     return count
 
 

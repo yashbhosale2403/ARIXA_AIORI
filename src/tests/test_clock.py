@@ -24,6 +24,7 @@ def case(tmp_path):
 
 @pytest.mark.parametrize("line, seconds, how", [
     ("Oct  9 05:02:12 db01 chronyd[612]: System clock wrong by 180.000412 seconds, adjustment started", 180.000412, "slew"),
+    ("Oct  9 05:02:12 db01 chronyd[612]: System clock wrong by 180.000412 seconds (ignored)", 180.000412, "measure"),
     ("Oct  9 05:02:12 db01 chronyd[612]: System clock wrong by -2.5 seconds, adjustment started", -2.5, "slew"),
     ("Oct  9 05:02:12 db01 chronyd[612]: System clock was stepped by 75.000000 seconds", 75.0, "step"),
     ("Oct  9 05:02:12 db01 ntpd[612]: time reset +180.000412 s", 180.000412, "step"),

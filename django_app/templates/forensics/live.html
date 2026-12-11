@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ARIXA | Live Lab</title>
+  {% load static %}
+  <link rel="stylesheet" href="{% static 'css/styles.css' %}">
+  <link rel="stylesheet" href="{% static 'css/live.css' %}">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("arixa_theme") || "dark");</script>
+</head>
+<body class="live-page">
+
+<header class="live-header">
+  <div class="brand">
+    <div class="logo">AR</div>
+    <div>
+      <div class="title" style="font-size:1.05rem;font-weight:700">ARIXA Live Lab</div>
+      <div class="subtitle" style="font-size:0.72rem">Logs analysed while they are written</div>
+    </div>
+  </div>
+  <div class="live-header-right">
+    <span id="live-badge" class="live-badge idle" role="status">&#9679; Waiting for logs</span>
+    <a href="/" class="btn btn-secondary">&#8592; Case dashboard</a>
+  </div>
+</header>
+
+<main class="live-main">
+
+  <!-- Lab control -->
+  <section class="card live-card">
+    <div class="live-card-head">
+      <div>
+        <h2>Lab</h2>
+        <p class="live-note">Three servers in three time zones (web01 London, bastion Kolkata, db01 New York with a clock 3 minutes slow),
+          an attacker, and an office host making normal traffic. All on private Docker networks on this computer.</p>
+      </div>
+      <div class="live-buttons" id="lab-buttons">
+        <button class="btn btn-primary" data-lab="start">&#9654; Start lab</button>
+        <button class="btn btn-danger" data-lab="attack" id="btn-attack">&#9889; Launch attack</button>
+        <button class="btn btn-secondary" data-lab="stop">&#9632; Stop</button>
+        <button class="btn btn-secondary" data-lab="reset" title="Stop the lab and clear the timeline. Evidence copies and the custody log are kept.">&#8635; Reset</button>
+      </div>
+    </div>
+    <div id="lab-off" class="live-note" style="display:none"></div>
+    <div id="lab-job" class="live-job"></div>
+    <div class="live-servers" id="servers"></div>
+    <div class="attack-steps" id="attack-steps" aria-label="Attack progress">
+      <div class="step" data-step="1"><b>1</b> Scan web01</div>
+      <div class="step" data-step="2"><b>2</b> Exploit + web shell</div>
+      <div class="step" data-step="3"><b>3</b> SSH guessing on bastion</div>
+      <div class="step" data-step="4"><b>4</b> Pivot to db01, dump data</div>
+    </div>
+  </section>
+
+  <!-- Clock check -->
+  <section id="clock-banner" class="card live-card clock-banner" style="display:none"></section>
+
+  <!-- Timeline lanes -->
+  <section class="card live-card">
+    <div class="live-card-head">
+      <div>
+        <h2>Timeline by server</h2>
+        <p class="live-note" id="time-note"></p>
+      </div>
+      <div class="seg" role="tablist" aria-label="Which times to show">
+        <button class="seg-btn" data-mode="written" role="tab">Times as written</button>
+        <button class="seg-btn active" data-mode="utc" role="tab">Corrected (UTC)</button>
+      </div>
+    </div>
+    <div id="lanes" class="lanes"></div>
+    <div class="lanes-legend">
+      <span><i class="dot sev-CRITICAL"></i>Critical</span><span><i class="dot sev-HIGH"></i>High</span>
+      <span><i class="dot sev-WARN"></i>Warn</span><span><i class="dot sev-INFO"></i>Info</span>
+      <span><i class="dot ring"></i>Part of an alert</span>
+    </div>
+  </section>
+
+  <div class="live-grid">
+    <!-- Attack path in time order -->
+    <section class="card live-card">
+      <h2>Attack path in time order</h2>
+      <p class="live-note">Events that belong to an alert, sorted by the times chosen above.</p>
+      <div class="table-wrap"><table class="live-table" id="path-table">
+        <thead><tr><th>#</th><th>Time</th><th>Server</th><th>What happened</th></tr></thead><tbody></tbody>
+      </table></div>
+    </section>
+
+    <!-- Alerts -->
+    <section class="card live-card">
+      <h2>Alerts <span class="count" id="alert-count">0</span></h2>
+      <div id="alerts" class="alerts"><p class="live-note">No alerts yet.</p></div>
+    </section>
+  </div>
+
+  <!-- Raw feed -->
+  <section class="card live-card">
+    <h2>Incoming lines <span class="count" id="event-count">0</span></h2>
+    <div class="table-wrap feed"><table class="live-table" id="feed-table">
+      <thead><tr><th>Received as</th><th>UTC</th><th>Server</th><th>Sev</th><th>Line</th></tr></thead><tbody></tbody>
+    </table></div>
+  </section>
+
+  <!-- Agent for a real server -->
+  <section class="card live-card">
+    <h2>Stream a real server</h2>
+    <p class="live-note">Copy <code>lab/agent/arixa_agent.py</code> to a Linux server you own and run it there. It sends only new complete
+      lines, with the server's time zone; ARIXA hashes every batch into the evidence store.</p>
+    <button class="btn btn-secondary" id="show-agent">Show the command</button>
+    <pre id="agent-cmd" class="agent-cmd" style="display:none"></pre>
+  </section>
+</main>
+
+<div id="tip" class="lane-tip" role="tooltip" style="display:none"></div>
+<script src="{% static 'js/live.js' %}"></script>
+</body>
+</html>

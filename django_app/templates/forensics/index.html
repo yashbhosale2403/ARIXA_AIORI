@@ -36,6 +36,7 @@
         <span style="color:var(--muted);font-size:0.7rem">[{{ analyst_role|default:"Investigator" }}]</span>
         <a href="/logout/" class="btn-logout" title="Sign out of DFIR session" style="margin-left:6px;color:var(--muted);text-decoration:none;font-weight:600;font-size:0.72rem;padding:2px 8px;border-radius:4px;background:rgba(255,255,255,0.06);transition:all 0.2s" onmouseover="this.style.color='#EF4444'" onmouseout="this.style.color='var(--muted)'">&#x23FB; Sign Out</a>
       </div>
+      <a href="/live/" class="btn btn-secondary" style="font-size:0.78rem;padding:5px 12px" title="Stream logs live from servers (or the Docker lab)">&#128225; Live Lab</a>
       <button id="theme-toggle" class="btn btn-secondary" style="font-size:0.78rem;padding:5px 12px">
         &#9728;&#65039; Light mode
       </button>
@@ -331,6 +332,7 @@
       <button class="nav-item nav-item-validation" data-tab="validation">&#9889; Validation</button>
       <button class="nav-item" data-tab="gaps">&#9888;&#65039; Parsing Gaps</button>
       <button class="nav-item nav-item-ai" data-tab="ai">&#10024; AI Copilot</button>
+      <a class="nav-live" href="/live/" title="Stream logs live from servers (or the Docker lab)">&#128225; Live Lab</a>
     </nav>
 
     <!-- =========================================================================

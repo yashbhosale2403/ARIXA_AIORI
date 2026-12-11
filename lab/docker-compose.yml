@@ -1,0 +1,64 @@
+# ARIXA live lab: three servers in three time zones, an attacker and normal traffic.
+# Start it from the ARIXA Live Lab page, or by hand:
+#   ARIXA_LIVE_TOKEN=<token from the Live Lab page> docker compose -p arixa-lab -f lab/docker-compose.yml up -d --build
+# Everything stays on two private Docker networks; the attacker can reach only these containers.
+name: arixa-lab
+
+x-server: &server
+  build: { context: ., dockerfile: server/Dockerfile }
+  image: arixa-lab-server
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  restart: unless-stopped
+
+x-agent-env: &agent-env
+  ARIXA_URL: ${ARIXA_URL:-http://host.docker.internal:8000}
+  ARIXA_LIVE_TOKEN: ${ARIXA_LIVE_TOKEN:?set ARIXA_LIVE_TOKEN (shown on the Live Lab page)}
+
+services:
+  web01:
+    <<: *server
+    hostname: web01
+    environment: { <<: *agent-env, ROLE: web, LAB_HOST: web01, TZ: Europe/London }
+    networks:
+      outside: { ipv4_address: 203.0.113.10 }
+      inside:  { ipv4_address: 10.20.0.10 }
+
+  bastion:
+    <<: *server
+    hostname: bastion
+    environment: { <<: *agent-env, ROLE: ssh, LAB_HOST: bastion, TZ: Asia/Kolkata }
+    networks:
+      outside: { ipv4_address: 203.0.113.11 }
+      inside:  { ipv4_address: 10.20.0.11 }
+
+  db01:
+    <<: *server
+    hostname: db01
+    # db01's clock runs 3 minutes slow; its time daemon notices and logs it.
+    environment: { <<: *agent-env, ROLE: db, LAB_HOST: db01, TZ: America/New_York,
+                   CLOCK_OFFSET_SECONDS: "-180", CLOCK_CHECK_EVERY: "120" }
+    networks:
+      inside: { ipv4_address: 10.20.0.12 }
+
+  attacker:
+    build: { context: ., dockerfile: tools/Dockerfile }
+    image: arixa-lab-tools
+    hostname: attacker
+    networks:
+      outside: { ipv4_address: 203.0.113.66 }
+
+  normal-traffic:
+    build: { context: ., dockerfile: tools/Dockerfile }
+    image: arixa-lab-tools
+    depends_on: [attacker, web01, bastion, db01]
+    hostname: office
+    command: ["/lab/normal.sh"]
+    restart: unless-stopped
+    networks:
+      inside: { ipv4_address: 10.20.0.20 }
+
+networks:
+  outside:        # TEST-NET-3 addresses (RFC 5737): look external, are never routed anywhere real
+    ipam: { config: [{ subnet: 203.0.113.0/24 }] }
+  inside:
+    ipam: { config: [{ subnet: 10.20.0.0/24 }] }

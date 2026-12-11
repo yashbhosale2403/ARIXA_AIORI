@@ -1,0 +1,5 @@
+#!/bin/sh
+# Lab stand-in for mysqldump: prints a fake dump header, no real database exists.
+echo "-- MySQL dump 10.13  (lab stand-in, no real data)"
+echo "-- Host: localhost    Database: customers"
+echo "CREATE TABLE customers (id INT, email VARCHAR(120));"

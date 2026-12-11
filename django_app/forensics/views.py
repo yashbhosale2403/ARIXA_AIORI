@@ -21,6 +21,8 @@ from src import (
     detect,
     evidence,
     exports,
+    labctl,
+    live,
     normalize,
     parsers,
     pipeline,
@@ -1351,3 +1353,141 @@ def api_verify_bundle(request):
     sealed = result.get("seal") or {}
     return JsonResponse({"ok": result["ok"], "name": upload.name, "checks": result["checks"],
                          "signed_by": (sealed.get("public_key") or {}).get("fingerprint")})
+
+
+# ---------------------------------------------------------------------------
+# Live streaming and the local Docker lab
+# ---------------------------------------------------------------------------
+MAX_LIVE_EVENTS = 400
+
+
+@csrf_exempt
+def api_live_ingest(request):
+    """
+    Agents POST raw log lines here (Authorization: Bearer <live token>). The batch is only queued:
+    the live worker hashes it into evidence, parses it to UTC and re-runs the rules.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    auth = request.headers.get("Authorization", "")
+    if not labctl.check_token(auth[7:] if auth.startswith("Bearer ") else ""):
+        return JsonResponse({"error": "bad or missing live token"}, status=401)
+    try:
+        settings = live.check_settings(request.headers.get("X-Arixa-Source", ""),
+                                       request.headers.get("X-Arixa-Timezone", "UTC"),
+                                       request.headers.get("X-Arixa-Skew", "0"),
+                                       request.headers.get("X-Arixa-Host", ""))
+        lines = live.receive(request.headers["X-Arixa-Source"], request.body, settings)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    live.ensure_worker()
+    return JsonResponse({"queued_lines": lines})
+
+
+def _is_local(request) -> bool:
+    return request.META.get("REMOTE_ADDR") in {"127.0.0.1", "::1"}
+
+
+_containers_cache = {"at": 0.0, "rows": []}
+
+
+def _lab_state(request) -> dict:
+    import time as _time
+    on = labctl.enabled() and _is_local(request)
+    state = {"enabled": on, "docker": bool(labctl.docker_path()) if on else False,
+             "job": labctl.job(), "attack": labctl.attack(), "containers": []}
+    if on and state["docker"]:
+        if _time.time() - _containers_cache["at"] > 3 or labctl.job()["running"]:
+            _containers_cache.update(at=_time.time(), rows=labctl.containers())
+        state["containers"] = _containers_cache["rows"]
+    return state
+
+
+@analyst_required
+def api_live_updates(request):
+    """Everything the Live Lab page needs, in one poll: new events, alerts, source health, lab state."""
+    live.ensure_worker()
+    try:
+        since = int(request.GET.get("since", "0"))
+    except ValueError:
+        since = 0
+    settings = pipeline.load_source_settings()
+    live_sources = {k for k, v in settings.items() if v.get("live")}
+    conn = database.connect()
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM timeline_events").fetchone()[0]
+        rows = conn.execute(
+            "SELECT id, timestamp_utc, source_file, log_format, source_ip, username, severity, "
+            "event_summary, raw_log FROM timeline_events WHERE id > ? ORDER BY id LIMIT ?",
+            (since, MAX_LIVE_EVENTS)).fetchall()
+        flagged = database.flagged_event_ids(conn)
+        detections = database.get_detections(conn)
+        clock = [f for f in _clock_findings(conn) if f["source"] in live_sources]
+    finally:
+        conn.close()
+    events = []
+    for r in rows:
+        year = (settings.get(r["source_file"]) or {}).get("year") or datetime.now().year
+        written, zone = live.as_written(r["raw_log"], year)
+        events.append({"id": r["id"], "utc": r["timestamp_utc"], "source": r["source_file"],
+                       "host": r["source_file"].split("/")[0], "severity": r["severity"],
+                       "ip": r["source_ip"], "user": r["username"], "summary": r["event_summary"],
+                       "raw": r["raw_log"][:300], "written": written, "written_zone": zone,
+                       "flagged": r["id"] in flagged})
+    alerts = [{"rule": d["rule"], "severity": d["severity"], "title": d["title"], "mitre": d.get("mitre"),
+               "description": d["description"], "first_seen": d.get("first_seen"),
+               "last_seen": d.get("last_seen")} for d in detections]
+    findings = [{"source": f["source"], "status": f["status"], "suggested_skew": f.get("suggested_skew"),
+                 "applied_skew": f.get("applied_skew"), "explain": f.get("explain")} for f in clock]
+    return JsonResponse({"events_total": total, "events": events, "alerts": alerts, "clock": findings,
+                         "flagged_ids": sorted(flagged)[-5000:],
+                         "live": live.status(), "lab": _lab_state(request),
+                         "tz": {k: v.get("timezone") for k, v in settings.items() if v.get("live")}})
+
+
+@csrf_exempt
+@analyst_required
+def api_lab_control(request, action):
+    """Start / stop / reset the lab or launch its attack. Local machine only, fixed commands only."""
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    if not labctl.enabled():
+        return JsonResponse({"error": "The Docker lab is switched off on this server."}, status=403)
+    if not _is_local(request):
+        return JsonResponse({"error": "The Docker lab can only be controlled from this computer."}, status=403)
+    if not labctl.docker_path():
+        return JsonResponse({"error": "Docker was not found. Install and start Docker Desktop."}, status=503)
+    url = f"http://host.docker.internal:{request.get_port()}"
+    try:
+        if action == "start":
+            live.ensure_worker()
+            labctl.start_job("up", url)
+        elif action == "stop":
+            labctl.start_job("down", then=live.seal_all)
+        elif action == "reset":
+            def fresh_case():
+                live.seal_all()
+                pipeline.reset_outputs()
+                evidence.log_custody("LIVE_LAB_RESET", {"note": "lab stopped and timeline cleared; "
+                                                                "evidence copies and custody log kept"})
+            labctl.start_job("down", then=fresh_case)
+        elif action == "attack":
+            labctl.start_attack()
+        else:
+            return JsonResponse({"error": "unknown action"}, status=404)
+    except RuntimeError as exc:
+        return JsonResponse({"error": str(exc)}, status=409)
+    return JsonResponse({"success": True, "lab": _lab_state(request)})
+
+
+def live_lab(request):
+    if not request.user.is_authenticated and not request.session.get("analyst_logged_in"):
+        return redirect(f"/login/?next={request.path}")
+    return render(request, "forensics/live.html", {})
+
+
+@analyst_required
+def api_live_agent_help(request):
+    """How to point a real server's agent at this ARIXA (the token is shown only to a logged-in analyst)."""
+    return JsonResponse({"token": labctl.live_token(),
+                         "ingest_url": request.build_absolute_uri("/api/live/ingest/")})
