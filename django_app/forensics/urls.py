@@ -5,6 +5,7 @@ urlpatterns = [
     path('login/', views.login_view, name='login'),
     path('logout/', views.logout_view, name='logout'),
     path('', views.index, name='index'),
+    path('start/', views.start, name='start'),
     path('api/events/', views.api_events, name='api_events'),
     path('api/event/<int:event_id>/', views.api_event_detail, name='api_event_detail'),
     path('api/attack-graph/', views.api_attack_graph, name='api_attack_graph'),

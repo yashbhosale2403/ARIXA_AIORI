@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ARIXA | Start</title>
+  {% load static %}
+  <link rel="stylesheet" href="{% static 'css/styles.css' %}?v={{ asset_v }}">
+  <link rel="stylesheet" href="{% static 'css/start.css' %}?v={{ asset_v }}">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("arixa_theme") || "dark");</script>
+</head>
+<body class="start-page">
+
+<header class="start-header">
+  <div class="brand">
+    <div class="logo">AR</div>
+    <div>
+      <div class="start-title">ARIXA</div>
+      <div class="start-sub">Forensic timeline &middot; signed in as {{ analyst_name }} ({{ analyst_role }})</div>
+    </div>
+  </div>
+  <a href="/logout/" class="btn btn-secondary">&#x23FB; Sign out</a>
+</header>
+
+<main class="start-main">
+  <h1>How do you want to work?</h1>
+  <p class="start-lead">Analyse log files you already have, or connect servers and pipelines and watch their logs live.</p>
+
+  <div class="start-grid">
+
+    <!-- LEFT: upload and the current case -->
+    <section class="card start-card" aria-labelledby="up-h">
+      <div class="start-icon">&#128193;</div>
+      <h2 id="up-h">Upload logs</h2>
+      <p class="start-note">Linux <code>auth.log</code>, Nginx/Apache <code>access.log</code> (also <code>.gz</code>, journald and Windows exports).
+        Each file is fingerprinted, sealed into evidence and analysed.</p>
+
+      <form id="start-upload" enctype="multipart/form-data">
+        <label class="drop" id="drop">
+          <input type="file" name="files" id="start-files" multiple>
+          <span class="drop-main">&#8679;&nbsp; Choose log files</span>
+          <span class="drop-sub" id="drop-sub">or drag them here</span>
+        </label>
+        <div class="start-row">
+          <label>Server time zone
+            <select name="timezone" class="select">
+              {% for tz in timezones %}<option value="{{ tz }}" {% if tz == selected_tz %}selected{% endif %}>{{ tz }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>Clock skew (s)
+            <input type="number" name="skew_seconds" class="input" value="0" step="1">
+          </label>
+        </div>
+        <button type="submit" class="btn btn-primary btn-full" id="start-analyse" disabled>&#9889; Upload &amp; analyse</button>
+        <div class="start-msg" id="start-msg" role="status"></div>
+      </form>
+
+      <h3>Case in use</h3>
+      {% if stats.events %}
+      <div class="mini-kpis">
+        <div><b>{{ stats.events }}</b><span>events</span></div>
+        <div><b>{{ alerts }}</b><span>alerts{% if crit_high %} &middot; {{ crit_high }} critical/high{% endif %}</span></div>
+        <div><b>{{ stats.sources }}</b><span>log sources</span></div>
+        <div><b class="{% if evidence_ok %}ok{% else %}bad{% endif %}">{% if evidence_ok %}&#10004; intact{% else %}&#9888; check{% endif %}</b><span>{{ evidence_files }} evidence files</span></div>
+      </div>
+      <p class="start-note">Events from {{ span }}</p>
+      {% else %}
+      <p class="start-note">No logs analysed yet.</p>
+      {% endif %}
+
+      {% if recent_uploads %}
+      <h3>Recently uploaded</h3>
+      <ul class="recent">
+        {% for u in recent_uploads %}
+        <li><span class="r-name">{{ u.label }}</span><span class="r-meta">{{ u.size|filesizeformat }} &middot; {{ u.when }}</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+
+      <a href="/" class="btn btn-secondary btn-full start-open">Open case dashboard &#8594;</a>
+    </section>
+
+    <!-- RIGHT: live -->
+    <section class="card start-card start-live" aria-labelledby="live-h">
+      <div class="start-icon">&#128225;</div>
+      <h2 id="live-h">Connect CI/CD pipeline</h2>
+      <p class="start-note">Turn on live ARIXA. Servers, build pipelines or the Docker lab stream their logs as they are written;
+        each batch is sealed, parsed to UTC and checked by the rules within seconds.</p>
+      <a href="/live/" class="btn btn-primary btn-full">&#9679; Go live{% if streaming_now %} &middot; {{ streaming_now }} streaming now{% endif %}</a>
+
+      <h3>Recently used</h3>
+      {% if recent_live %}
+      <ul class="recent">
+        {% for s in recent_live %}
+        <li>
+          <a href="/live/" class="r-link">
+            <span class="r-name">{% if s.streaming %}<i class="r-dot on"></i>{% else %}<i class="r-dot"></i>{% endif %}{{ s.source }}</span>
+            <span class="r-meta">{{ s.timezone }}{% if s.skew_seconds %} &middot; clock fix {{ s.skew_seconds }} s{% endif %} &middot; {{ s.lines }} lines &middot; {{ s.ago }}</span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="start-note">Nothing connected yet. Go live, then start the lab or point an agent at this ARIXA.</p>
+      {% endif %}
+    </section>
+  </div>
+</main>
+
+<script src="{% static 'js/start.js' %}?v={{ asset_v }}"></script>
+</body>
+</html>

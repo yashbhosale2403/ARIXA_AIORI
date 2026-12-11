@@ -34,6 +34,7 @@
         <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#10B981;box-shadow:0 0 6px #10B981"></span>
         <span style="font-weight:600;color:var(--text)">{{ analyst_name|default:"Lead Analyst" }}</span>
         <span style="color:var(--muted);font-size:0.7rem">[{{ analyst_role|default:"Investigator" }}]</span>
+        <a href="/start/" title="Back to the start page" style="margin-left:6px;color:var(--muted);text-decoration:none;font-weight:600;font-size:0.72rem;padding:2px 8px;border-radius:4px;background:rgba(255,255,255,0.06)">&#8962; Home</a>
         <a href="/logout/" class="btn-logout" title="Sign out of DFIR session" style="margin-left:6px;color:var(--muted);text-decoration:none;font-weight:600;font-size:0.72rem;padding:2px 8px;border-radius:4px;background:rgba(255,255,255,0.06);transition:all 0.2s" onmouseover="this.style.color='#EF4444'" onmouseout="this.style.color='var(--muted)'">&#x23FB; Sign Out</a>
       </div>
       <a href="/live/" class="btn btn-secondary" style="font-size:0.78rem;padding:5px 12px" title="Stream logs live from servers (or the Docker lab)">&#128225; Live Lab</a>
@@ -265,7 +266,8 @@
         <div class="analyst-badge" style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.3);border-radius:20px;font-size:0.75rem">
           <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#10B981;box-shadow:0 0 6px #10B981"></span>
           <span style="font-weight:600;color:var(--text)">{{ analyst_name|default:"Lead Analyst" }}</span>
-          <a href="/logout/" class="btn-logout" title="Sign out of DFIR session" style="margin-left:4px;color:var(--muted);text-decoration:none;font-weight:600;font-size:0.7rem;padding:2px 6px;border-radius:4px;background:rgba(255,255,255,0.06);transition:all 0.2s" onmouseover="this.style.color='#EF4444'" onmouseout="this.style.color='var(--muted)'">&#x23FB; Sign Out</a>
+          <a href="/start/" title="Back to the start page" style="margin-left:6px;color:var(--muted);text-decoration:none;font-weight:600;font-size:0.72rem;padding:2px 8px;border-radius:4px;background:rgba(255,255,255,0.06)">&#8962; Home</a>
+        <a href="/logout/" class="btn-logout" title="Sign out of DFIR session" style="margin-left:4px;color:var(--muted);text-decoration:none;font-weight:600;font-size:0.7rem;padding:2px 6px;border-radius:4px;background:rgba(255,255,255,0.06);transition:all 0.2s" onmouseover="this.style.color='#EF4444'" onmouseout="this.style.color='var(--muted)'">&#x23FB; Sign Out</a>
         </div>
 
         <span id="chip-evidence-slot" style="display:contents">

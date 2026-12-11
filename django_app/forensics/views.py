@@ -243,7 +243,7 @@ def _get_case_context(conn, request=None):
 
 
 def login_view(request):
-    next_url = request.GET.get("next") or request.POST.get("next") or "/"
+    next_url = request.GET.get("next") or request.POST.get("next") or "/start/"
     if request.user.is_authenticated or request.session.get("analyst_logged_in"):
         return redirect(next_url)
 
@@ -325,11 +325,75 @@ def logout_view(request):
 
 def index(request):
     if not request.user.is_authenticated and not request.session.get("analyst_logged_in"):
-        return redirect(f"/login/?next={request.path}")
+        return redirect("/login/")   # signing in lands on the start page
     conn = database.connect()
     context = _get_case_context(conn, request)
     conn.close()
     return render(request, "forensics/index.html", context)
+
+
+def _ago(seconds) -> str:
+    if seconds is None:
+        return "never"
+    seconds = int(seconds)
+    if seconds < 30:
+        return "streaming now"
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "min")):
+        if seconds >= size:
+            n = seconds // size
+            return f"{n} {unit}{'s' if n > 1 and unit != 'min' else ''} ago"
+    return f"{seconds} s ago"
+
+
+def start(request):
+    """The page after sign-in: analyse uploaded files (left) or go live with streaming logs (right)."""
+    if not request.user.is_authenticated and not request.session.get("analyst_logged_in"):
+        return redirect(f"/login/?next={request.path}")
+    conn = database.connect()
+    try:
+        stats = database.stats(conn)
+        detections = database.get_detections(conn)
+    finally:
+        conn.close()
+    checks = evidence.verify(log=False)
+
+    # Uploaded files (live segments are listed on the right instead), newest first, one row per file.
+    uploads = {}
+    for m in evidence.load_manifest():
+        label = m.get("source_label") or ""
+        if label.startswith("live__"):
+            continue
+        row = uploads.setdefault(label, {"label": label, "size": 0, "when": ""})
+        row["size"] += m.get("size_bytes") or 0
+        row["when"] = max(row["when"], m.get("ingested_utc") or "")
+    recent_uploads = sorted(uploads.values(), key=lambda r: r["when"], reverse=True)[:6]
+    nice = lambda t: (t or "-").replace("T", " ").rstrip("Z")[:16]
+    for r in recent_uploads:
+        r["when"] = nice(r["when"]) + " UTC"
+
+    # Live sources that have sent lines, most recently heard first.
+    recent_live = []
+    for src in live.status()["sources"]:
+        recent_live.append({**src, "ago": _ago(src.get("seconds_since_last")),
+                            "streaming": (src.get("seconds_since_last") or 1e9) < 30})
+    recent_live.sort(key=lambda r: r["seconds_since_last"] if r["seconds_since_last"] is not None else 1e12)
+
+    name = request.session.get("analyst_name") or (request.user.get_username() if request.user.is_authenticated else "analyst")
+    return render(request, "forensics/start.html", {
+        "stats": stats,
+        "span": f"{nice(stats.get('first'))} to {nice(stats.get('last'))} UTC",
+        "alerts": len(detections),
+        "crit_high": sum(1 for d in detections if d.get("severity") in ("CRITICAL", "HIGH")),
+        "evidence_files": len(checks),
+        "evidence_ok": bool(checks) and all(c["status"] == "OK" for c in checks),
+        "recent_uploads": recent_uploads,
+        "recent_live": recent_live[:6],
+        "streaming_now": sum(1 for r in recent_live if r["streaming"]),
+        "timezones": TIMEZONES,
+        "selected_tz": request.session.get("selected_tz") or "UTC",
+        "analyst_name": name,
+        "analyst_role": request.session.get("analyst_role") or "Incident Responder",
+    })
 
 
 def enrich_event_geo(e: dict) -> dict:

@@ -241,7 +241,7 @@
 
       <form method="POST" action="/login/" id="login-form">
         {% csrf_token %}
-        <input type="hidden" name="next" value="{{ next_url|default:'/' }}">
+        <input type="hidden" name="next" value="{{ next_url|default:'/start/' }}">
 
         <!-- Username -->
         <div class="input-group">
