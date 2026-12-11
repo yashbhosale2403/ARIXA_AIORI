@@ -2106,7 +2106,7 @@ document.addEventListener("DOMContentLoaded", () => {
     cur.value = keep;
   }
 
-  function refreshDashboard() {
+  function refreshDashboard(hard = false) {
     liveBusy = true;
     return fetch(window.location.pathname, { credentials: "same-origin" })
       .then(r => {
@@ -2129,8 +2129,8 @@ document.addEventListener("DOMContentLoaded", () => {
           syncSelect(document.getElementById(id), doc.getElementById(id)));
         filterDetectionsLive();                      // keep the analyst's filters on the new rows
         filterOverviewLive();
-        fetchTimelineEvents(true);
-        return renderInteractiveAttackGraph(true);
+        fetchTimelineEvents(!hard);
+        return renderInteractiveAttackGraph(!hard);   // hard: rebuild the graph with a fresh layout
       })
       .finally(() => { liveBusy = false; lastRefresh = Date.now(); });
   }
@@ -2185,6 +2185,31 @@ document.addEventListener("DOMContentLoaded", () => {
           .catch(err => { caseVersion = null; console.warn("Live refresh:", err); });
       })
       .catch(() => {});
+  }
+
+  // Hard refresh button (graph toolbar): reload every panel now and redraw the graph from scratch
+  const btnGraphRefresh = document.getElementById("btn-graph-refresh");
+  if (btnGraphRefresh) {
+    btnGraphRefresh.addEventListener("click", () => {
+      if (btnGraphRefresh.disabled) return;
+      btnGraphRefresh.disabled = true;
+      btnGraphRefresh.innerHTML = "&#10227; Refreshing...";
+      const waitIdle = () => new Promise(res => {
+        const tick = () => (liveBusy ? setTimeout(tick, 100) : res());
+        tick();
+      });
+      waitIdle()
+        .then(() => refreshDashboard(true))
+        .then(() => {
+          caseVersion = null;                        // take a fresh baseline on the next poll
+          showForensicToast("Dashboard refreshed: latest data loaded and graph redrawn.", "success");
+        })
+        .catch(err => showForensicToast("Refresh failed: " + err.message, "danger"))
+        .finally(() => {
+          btnGraphRefresh.disabled = false;
+          btnGraphRefresh.innerHTML = "&#10227; Refresh";
+        });
+    });
   }
 
   setInterval(pollCase, LIVE_POLL_MS);
