@@ -17,8 +17,10 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -147,6 +149,48 @@ def run() -> dict:
         "rule_names": RULE_NAMES,
         "ran_utc": evidence.now_utc_iso(),
     }
+
+
+_scorecard = {"key": None, "value": None}
+_scorecard_lock = threading.Lock()
+RESULT_MARK = "ARIXA_SCORECARD_JSON:"
+
+
+def _fingerprint() -> tuple:
+    """Changes when the engine code or the sample logs change (then the scorecard is re-run)."""
+    files = [config.PROJECT_DIR / "config.py", *sorted((config.PROJECT_DIR / "src").glob("*.py"))]
+    if config.SAMPLE_LOGS_DIR.is_dir():
+        files += sorted(p for p in config.SAMPLE_LOGS_DIR.rglob("*") if p.is_file())
+    return tuple((str(f), f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.exists())
+
+
+def run_isolated(timeout: int = 300) -> dict:
+    """
+    The scorecard for a long-running process such as the web server.
+
+    run() points the case paths in `config` at throwaway folders while it works. Those paths are
+    shared by every thread, so in the server a live-log batch, a custody line or a clock-check
+    Apply that happened at the same moment would land in the throwaway case. Running it in its
+    own Python process keeps this process's paths untouched. The result is cached until the
+    engine code or the sample logs change.
+    """
+    key = _fingerprint()
+    if _scorecard["key"] == key:
+        return _scorecard["value"]
+    with _scorecard_lock:
+        if _scorecard["key"] == key:
+            return _scorecard["value"]
+        code = ("import json, sys; sys.path.insert(0, '.'); from src import validate; "
+                f"r = validate.run(); print(); print({RESULT_MARK!r} + json.dumps(r))")
+        proc = subprocess.run([sys.executable, "-c", code], cwd=str(config.PROJECT_DIR),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        lines = [l for l in proc.stdout.splitlines() if l.startswith(RESULT_MARK)]
+        if proc.returncode != 0 or not lines:
+            tail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
+            raise RuntimeError(f"validation run failed: {tail[0][:200]}")
+        _scorecard.update(key=key, value=json.loads(lines[-1][len(RESULT_MARK):]))
+        return _scorecard["value"]
 
 
 def clock_proof() -> dict:

@@ -653,7 +653,7 @@ def build_html(conn=None) -> str:
     if ai_data and ai_data.get("narrative"):
         doc += f"""
     <div class="narrative-callout">
-      <div class="narrative-lead">&#10024; Guarded Gemini AI Analysis &middot; Model: {esc(ai_data.get("model", "gemini-flash"))} &middot; Strictly Grounded Against SQLite Timeline</div>
+      <div class="narrative-lead">&#10024; Guarded AI Analysis &middot; Model: {esc(ai_data.get("model", "AI"))} &middot; Strictly Grounded Against SQLite Timeline</div>
       <div class="narrative-text">
         {esc(ai_data.get("narrative", "")).replace(chr(10), "<br><br>")}
       </div>
@@ -1121,7 +1121,7 @@ def _write_structured_pdf(conn, path) -> bool:
         narrative = _clean_text(ai.get("narrative", ""))
         pdf.set_font("Helvetica", "I", 8)
         pdf.set_text_color(107, 33, 168)
-        pdf.cell(0, 4, f"Guarded Gemini AI Narrative  |  Model: {ai.get('model', 'gemini')}  |  Strictly Grounded Against SQLite")
+        pdf.cell(0, 4, f"Guarded AI Narrative  |  Model: {ai.get('model', 'AI')}  |  Strictly Grounded Against SQLite")
         pdf.ln(5)
         pdf.set_font("Helvetica", "", 8.5)
         pdf.set_text_color(30, 41, 59)

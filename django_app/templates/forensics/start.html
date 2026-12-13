@@ -86,14 +86,14 @@
       <h2 id="live-h">Connect CI/CD pipeline</h2>
       <p class="start-note">Turn on live ARIXA. Servers, build pipelines or the Docker lab stream their logs as they are written;
         each batch is sealed, parsed to UTC and checked by the rules within seconds.</p>
-      <a href="/live/" class="btn btn-primary btn-full">&#9679; Go live{% if streaming_now %} &middot; {{ streaming_now }} streaming now{% endif %}</a>
+      <a href="/?live=1" class="btn btn-primary btn-full">&#9679; Go live{% if streaming_now %} &middot; {{ streaming_now }} streaming now{% endif %}</a>
 
       <h3>Recently used</h3>
       {% if recent_live %}
       <ul class="recent">
         {% for s in recent_live %}
         <li>
-          <a href="/live/" class="r-link">
+          <a href="/" class="r-link">
             <span class="r-name">{% if s.streaming %}<i class="r-dot on"></i>{% else %}<i class="r-dot"></i>{% endif %}{{ s.source }}</span>
             <span class="r-meta">{{ s.timezone }}{% if s.skew_seconds %} &middot; clock fix {{ s.skew_seconds }} s{% endif %} &middot; {{ s.lines }} lines &middot; {{ s.ago }}</span>
           </a>
@@ -103,6 +103,8 @@
       {% else %}
       <p class="start-note">Nothing connected yet. Go live, then start the lab or point an agent at this ARIXA.</p>
       {% endif %}
+
+      <a href="/live/" class="start-lab-link">&#9879; Open the Docker attack lab &#8594;</a>
     </section>
   </div>
 </main>

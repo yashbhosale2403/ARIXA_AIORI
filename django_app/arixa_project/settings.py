@@ -125,3 +125,5 @@ SECURE_HSTS_SECONDS = 3600 if ((not DEBUG) and IS_RENDER) else 0
 SECURE_HSTS_INCLUDE_SUBDOMAINS = False
 SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = "same-origin"
+# Firebase "Sign in with Google" opens a popup that must report back to this page.
+SECURE_CROSS_ORIGIN_OPENER_POLICY = "same-origin-allow-popups"

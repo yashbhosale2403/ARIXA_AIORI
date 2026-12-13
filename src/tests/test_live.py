@@ -138,3 +138,55 @@ def test_sudo_without_a_terminal_is_parsed():
         event, reason = parsers.parse_line(line, "db01/auth.log", {"timezone": "UTC", "skew_seconds": 0, "year": 2026}, set())
         assert reason is None and event["username"] == "deploy"
         assert "sudo" in event["event_summary"].lower() and "/etc/shadow" in event["event_summary"]
+
+
+def test_delete_session_cannot_interleave_with_a_live_batch(case):
+    """A reset while agents stream must not leave behind events from a batch the worker was mid-way
+    through (they used to land right after the wipe, with no evidence file behind them)."""
+    import threading
+    import time as _time
+    holding, release = threading.Event(), threading.Event()
+    landed = []
+
+    def worker_mid_batch():
+        wconn = database.connect()            # SQLite connections stay in their own thread
+        with live.LOCK:                       # the worker holds this lock while it ingests a batch
+            holding.set()
+            release.wait(5)
+            _send("web01/access.log", _web(), WEB)
+            landed.append(live.process_once(wconn))   # the batch lands while the lock is still held
+        wconn.close()
+
+    w = threading.Thread(target=worker_mid_batch)
+    w.start()
+    holding.wait(5)
+    done = threading.Event()
+    d = threading.Thread(target=lambda: (pipeline.delete_session(), done.set()))
+    d.start()
+    _time.sleep(0.3)
+    assert not done.is_set(), "delete_session must wait for the live worker's lock"
+    release.set()
+    w.join(5)
+    d.join(5)
+    assert done.is_set()
+    assert landed and landed[0] > 0, "the in-flight batch really was ingested before the wipe"
+    conn = database.connect()
+    assert conn.execute("SELECT COUNT(*) FROM timeline_events").fetchone()[0] == 0
+    conn.close()
+    assert evidence.load_manifest() == []
+
+
+def test_delete_session_sweeps_evidence_copies_missing_from_the_manifest(case):
+    import os
+    import stat as _stat
+    config.EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    orphan = config.EVIDENCE_DIR / "0123456789ab_live__web01__access.log__seg00524.log"
+    orphan.write_text("x\n", encoding="utf-8")
+    os.chmod(orphan, _stat.S_IREAD)                       # evidence copies are read-only
+    keep = config.EVIDENCE_DIR / "notes.txt"              # not an evidence copy: left alone
+    keep.write_text("keep\n", encoding="utf-8")
+    result = pipeline.delete_session()
+    assert not orphan.exists()
+    assert keep.exists()
+    assert config.CUSTODY_LOG_PATH.exists()               # the audit trail is always kept
+    assert result["evidence_removed"] == 1

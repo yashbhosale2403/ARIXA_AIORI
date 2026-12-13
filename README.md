@@ -162,6 +162,26 @@ The safety measures:
 
 > **Never commit `.env`** - it is already in `.gitignore`.
 
+### Optional live alerts (Slack / Discord)
+
+In live mode, each new CRITICAL detection is posted once to a Slack or Discord channel, so nobody
+has to watch the screen. The dashboard's **Alerts** (bell) button can also pop up browser notifications.
+
+**Slack, step by step**
+
+1. Open https://api.slack.com/apps, choose **Create New App**, then **From scratch**. Name it `ARIXA` and pick your workspace.
+2. In the app's left menu, open **Incoming Webhooks** and switch **Activate Incoming Webhooks** on.
+3. Click **Add New Webhook to Workspace**, pick the channel (for example `#incidents`) and click **Allow**.
+4. Copy the webhook URL (`https://hooks.slack.com/services/...`). Treat it like a password.
+5. In `src/.env` add `ARIXA_ALERT_WEBHOOK=<that URL>` (optional: `ARIXA_ALERT_MIN_SEVERITY=HIGH`,
+   `ARIXA_PUBLIC_URL=http://127.0.0.1:8000` for a dashboard link in each message).
+6. Restart the dashboard, click the bell, then **Send test**. The message should appear in the channel.
+
+**Discord:** channel **Settings > Integrations > Webhooks > New Webhook > Copy Webhook URL**, then the same steps 5-6.
+
+Alerts that were already in the case when live mode started are not re-sent. Each send (or failure)
+is written to the chain of custody without the URL.
+
 ---
 
 ## Live tamper demo

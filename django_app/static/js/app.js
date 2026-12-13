@@ -55,6 +55,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       if (target === "overview") {
         renderInteractiveAttackGraph();
+        loadAttackOverview();
       }
       if (target === "timeline") {
         fetchTimelineEvents();
@@ -71,6 +72,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnReset = document.getElementById("btn-reset-filters");
 
   let activeSeverities = [];
+  let detectionFilter = null;          // {ids: [detection ids], label}: set from the ATT&CK views
 
   // Apply live filters across Timeline, Detections, and Overview
   function applyLiveFilters(autoSwitchTab = true) {
@@ -207,6 +209,8 @@ document.addEventListener("DOMContentLoaded", () => {
       searchInput.value = "";
     } else if (type === "source" && sourceSelect) {
       sourceSelect.value = "";
+    } else if (type === "det") {
+      detectionFilter = null;
     } else if (type === "sev") {
       if (val) {
         activeSeverities = activeSeverities.filter(s => s !== val);
@@ -222,6 +226,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   window.clearAllTimelineFilters = function() {
+    detectionFilter = null;
     if (searchInput) searchInput.value = "";
     if (ipSelect) ipSelect.value = "";
     if (userSelect) userSelect.value = "";
@@ -239,6 +244,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (userSelect && userSelect.value) params.set("user", userSelect.value);
     if (sourceSelect && sourceSelect.value) params.set("source", sourceSelect.value);
     if (activeSeverities.length > 0) params.set("sev", activeSeverities.join(","));
+    if (detectionFilter) params.set("det", detectionFilter.ids.join(","));
 
     // Update filter chip count
     let filterCount = 0;
@@ -247,6 +253,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (userSelect && userSelect.value) filterCount++;
     if (sourceSelect && sourceSelect.value) filterCount++;
     filterCount += activeSeverities.length;
+    if (detectionFilter) filterCount++;
 
     const filterChip = document.getElementById("chip-filters");
     if (filterChip) {
@@ -265,6 +272,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const quickClearBtn = document.getElementById("btn-quick-clear-timeline");
 
     const chips = [];
+    if (detectionFilter) {
+      chips.push(`
+        <span class="filter-cut-chip">
+          <span style="color:#EF4444">\uD83C\uDFAF Attack:</span> <b>${escapeHtml(detectionFilter.label)}</b>
+          <button type="button" class="chip-cut-btn" onclick="removeFilter('det')" title="Show all events again">&times;</button>
+        </span>
+      `);
+    }
     if (ipSelect && ipSelect.value) {
       chips.push(`
         <span class="filter-cut-chip">
@@ -323,30 +338,33 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
-    const tableBody = document.getElementById("timeline-table-body");
-    const countSpan = document.getElementById("timeline-count");
-    if (tableBody && !quiet) {
-      tableBody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted)">Loading timeline events...</td></tr>';
+    const paramStr = params.toString();
+    const same = paramStr === tl.params && tl.end > tl.start;
+    if (quiet && same) {
+      // Live refresh: reload the same stretch of rows so the view does not jump; when the
+      // newest event is in view, take one page more so the events that just arrived appear.
+      const keep = tl.end - tl.start + (tl.end >= tl.count ? TL_PAGE : 0);
+      return tlLoad({ offset: tl.start, limit: Math.min(TL_MAX_ROWS, keep), mode: "replace", quiet: true });
     }
+    tl.params = paramStr;
+    return tlLoad({ offset: 0, limit: TL_PAGE, mode: "replace", quiet });
+  }
 
-    fetch(`/api/events/?${params.toString()}`)
-      .then(r => r.json())
-      .then(data => {
-        if (countSpan) countSpan.innerText = `${data.count} of ${data.total} events`;
+  // ---------------------------------------------------------------------------
+  // Timeline paging: the table holds one stretch of the (filtered, time-ordered) events,
+  // [tl.start, tl.end). Scrolling near either end loads the next 200 rows; past 1,000 rows the
+  // far end is dropped, so the page stays small even for 100,000+ events.
+  // ---------------------------------------------------------------------------
+  const TL_PAGE = 200, TL_MAX_ROWS = 1000;
+  const tl = { params: "", start: 0, end: 0, count: 0, total: 0, busy: false, seq: 0 };
+  let tlObserver = null;
 
-        if (!tableBody) return;
-        if (!data.events || data.events.length === 0) {
-          tableBody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:28px;color:var(--muted)">No events match the current filters.</td></tr>';
-          return;
-        }
-
-        let html = "";
-        data.events.forEach(e => {
-          const sevClass = `sev-${(e.severity || "info").toLowerCase()}`;
-          const rowClass = `table-row-${(e.severity || "info").toLowerCase()}`;
-          const sourceBasename = e.source_file ? e.source_file.split("/").pop() : "";
-          html += `
-            <tr class="${rowClass}" onclick="openEventDetail(${e.id})">
+  function tlRowHtml(e) {
+    const sevClass = `sev-${(e.severity || "info").toLowerCase()}`;
+    const rowClass = `table-row-${(e.severity || "info").toLowerCase()}`;
+    const sourceBasename = e.source_file ? e.source_file.split("/").pop() : "";
+    return `
+            <tr class="${rowClass} tl-row" onclick="openEventDetail(${e.id})">
               <td class="cell-id" style="text-align:center">#${e.id}</td>
               <td class="cell-time">
                 <div style="font-weight:700;font-family:Consolas,monospace;color:var(--text);font-size:0.80rem">${e.timestamp_utc || ""}</div>
@@ -369,21 +387,146 @@ document.addEventListener("DOMContentLoaded", () => {
               <td class="cell-ip">${e.source_ip || "-"}</td>
               <td class="cell-user">${e.username || "-"}</td>
               <td style="font-size:0.83rem;line-height:1.45;word-break:break-word">${escapeHtml(e.event_summary || e.raw_log || "")}</td>
-            </tr>
-          `;
-        });
-        tableBody.innerHTML = html;
+            </tr>`;
+  }
 
-        // Render Chart
-        renderTimelineChart(data.buckets, quiet);
+  function tlMoreHtml(dir) {
+    const n = dir === "up" ? tl.start : tl.count - tl.end;
+    if (n <= 0) return "";
+    const label = dir === "up" ? `&#8593; ${n.toLocaleString()} earlier event${n === 1 ? "" : "s"}` : `&#8595; ${n.toLocaleString()} more event${n === 1 ? "" : "s"}`;
+    return `<tr class="tl-more" data-dir="${dir}"><td colspan="7"><button type="button" class="tl-more-btn" data-dir="${dir}">${label} &middot; load</button></td></tr>`;
+  }
+
+  function tlCountText() {
+    const countSpan = document.getElementById("timeline-count");
+    if (!countSpan) return;
+    const shown = tl.count ? ` \u00b7 showing ${(tl.start + 1).toLocaleString()}\u2013${tl.end.toLocaleString()}` : "";
+    countSpan.innerText = `${tl.count} of ${tl.total} events${tl.count > TL_PAGE ? shown : ""}`;
+  }
+
+  // Keep what is on screen still while rows are added or removed above it.
+  function tlKeepPlace(change) {
+    const rows = document.querySelectorAll("#timeline-table-body tr.tl-row");
+    let anchor = null;
+    for (const r of rows) { if (r.getBoundingClientRect().bottom > 0) { anchor = r; break; } }
+    const before = anchor ? anchor.getBoundingClientRect().top : 0;
+    change();
+    if (anchor && anchor.isConnected) {
+      const moved = anchor.getBoundingClientRect().top - before;
+      if (moved) window.scrollBy(0, moved);
+    }
+  }
+
+  function tlWatchEdges() {
+    if (!("IntersectionObserver" in window)) return;     // the load buttons still work
+    if (!tlObserver) {
+      tlObserver = new IntersectionObserver(entries => {
+        entries.forEach(en => { if (en.isIntersecting) tlMore(en.target.dataset.dir); });
+      }, { rootMargin: "900px 0px" });
+    }
+    tlObserver.disconnect();
+    document.querySelectorAll("#timeline-table-body tr.tl-more").forEach(r => tlObserver.observe(r));
+  }
+
+  function tlMore(dir) {
+    if (tl.busy) return;
+    if (dir === "down" && tl.end < tl.count) {
+      tlLoad({ offset: tl.end, limit: TL_PAGE, mode: "append" });
+    } else if (dir === "up" && tl.start > 0) {
+      const from = Math.max(0, tl.start - TL_PAGE);
+      tlLoad({ offset: from, limit: tl.start - from, mode: "prepend" });
+    }
+  }
+
+  function tlLoad({ offset, limit, mode, quiet = false, anchor = "" }) {
+    const tableBody = document.getElementById("timeline-table-body");
+    const seq = ++tl.seq;
+    tl.busy = true;
+    if (tableBody && mode === "replace" && !quiet) {
+      tableBody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--muted)">Loading timeline events...</td></tr>';
+    }
+    const params = new URLSearchParams(tl.params);
+    params.set("limit", limit);
+    if (anchor === "end") params.set("anchor", "end"); else params.set("offset", offset);
+
+    return fetch(`/api/events/?${params.toString()}`)
+      .then(r => r.json())
+      .then(data => {
+        if (seq !== tl.seq) return;                     // a newer request has taken over
+        tl.busy = false;
+        tl.count = data.count; tl.total = data.total;
+        if (!tableBody) return;
+        const events = data.events || [];
+        const rowsHtml = events.map(tlRowHtml).join("");
+
+        if (mode === "replace") {
+          tl.start = data.offset || 0;
+          tl.end = tl.start + events.length;
+          if (!events.length) {
+            tableBody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:28px;color:var(--muted)">No events match the current filters.</td></tr>';
+          } else {
+            tableBody.innerHTML = tlMoreHtml("up") + rowsHtml + tlMoreHtml("down");
+          }
+          renderTimelineChart(data.buckets, quiet);
+        } else if (mode === "append") {
+          tableBody.querySelectorAll("tr.tl-more").forEach(r => r.remove());
+          tableBody.insertAdjacentHTML("beforeend", rowsHtml);
+          tl.end += events.length;
+          const extra = tl.end - tl.start - TL_MAX_ROWS;
+          if (extra > 0) {
+            tlKeepPlace(() => {
+              const rows = tableBody.querySelectorAll("tr.tl-row");
+              for (let i = 0; i < extra; i++) rows[i].remove();
+            });
+            tl.start += extra;
+          }
+          tlKeepPlace(() => {
+            tableBody.insertAdjacentHTML("afterbegin", tlMoreHtml("up"));
+          });
+          tableBody.insertAdjacentHTML("beforeend", tlMoreHtml("down"));
+        } else if (mode === "prepend") {
+          tlKeepPlace(() => {
+            tableBody.querySelectorAll("tr.tl-more").forEach(r => r.remove());
+            tableBody.insertAdjacentHTML("afterbegin", rowsHtml);
+            tl.start -= events.length;
+            const extra = tl.end - tl.start - TL_MAX_ROWS;
+            if (extra > 0) {
+              const rows = tableBody.querySelectorAll("tr.tl-row");
+              for (let i = rows.length - extra; i < rows.length; i++) rows[i].remove();
+              tl.end -= extra;
+            }
+            tableBody.insertAdjacentHTML("afterbegin", tlMoreHtml("up"));
+            tableBody.insertAdjacentHTML("beforeend", tlMoreHtml("down"));
+          });
+        }
+        tlCountText();
+        tlWatchEdges();
       })
       .catch(err => {
+        if (seq !== tl.seq) return;
+        tl.busy = false;
         console.error("Error fetching timeline events:", err);
-        if (tableBody) {
-          tableBody.innerHTML = `<tr><td colspan="8" style="color:var(--s-crit);text-align:center;padding:20px">Error loading events: ${err}</td></tr>`;
+        if (tableBody && mode === "replace") {
+          tableBody.innerHTML = `<tr><td colspan="7" style="color:var(--s-crit);text-align:center;padding:20px">Error loading events: ${escapeHtml(String(err))}</td></tr>`;
         }
       });
   }
+
+  // Load buttons (also the fallback when IntersectionObserver is missing)
+  document.addEventListener("click", ev => {
+    const b = ev.target.closest(".tl-more-btn");
+    if (b) { ev.stopPropagation(); tlMore(b.dataset.dir); }
+  });
+
+  // Used by the floating jump buttons: the newest / oldest event may not be loaded yet.
+  window.timelinePager = {
+    atStart: () => tl.start <= 0,
+    atEnd: () => tl.end >= tl.count,
+    jumpStart: () => tl.start <= 0 ? Promise.resolve()
+      : tlLoad({ offset: 0, limit: TL_PAGE, mode: "replace", quiet: true }),
+    jumpEnd: () => tl.end >= tl.count ? Promise.resolve()
+      : tlLoad({ limit: TL_PAGE, mode: "replace", quiet: true, anchor: "end" }),
+  };
 
   // Chart Rendering
   function renderTimelineChart(buckets, quiet = false) {
@@ -1482,17 +1625,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function updateEvidenceUi(data) {
     if (!data) return;
+    // An empty case (fresh start, or just reset) has nothing to verify: that is "no evidence yet",
+    // never a tamper alarm.
+    const empty = data.empty || (data.total_files === 0 && !(data.checks && data.checks.length));
+    const tampered = data.tampered_count || 0;
 
     // 1. Update Header Chip
     const chipEvidence = document.getElementById("chip-evidence");
     if (chipEvidence) {
-      if (data.all_ok) {
+      if (empty) {
+        chipEvidence.className = "chip";
+        chipEvidence.innerHTML = `&#9675; No evidence yet`;
+        chipEvidence.setAttribute("title", "No evidence files in this case yet");
+      } else if (data.all_ok) {
         chipEvidence.className = "chip ok";
         chipEvidence.innerHTML = `&#10004; ${data.total_files || (data.checks ? data.checks.length : 0)} evidence files intact`;
         chipEvidence.setAttribute("title", "Chain of Custody verified: all evidence files match original SHA-256 hashes");
       } else {
         chipEvidence.className = "chip bad";
-        chipEvidence.innerHTML = `&#9888; TAMPER DETECTED (${data.tampered_count || 1})`;
+        chipEvidence.innerHTML = `&#9888; TAMPER DETECTED (${tampered})`;
         chipEvidence.setAttribute("title", "CRITICAL: Hash mismatch detected on evidence files on disk! Unauthorized modification.");
       }
     }
@@ -1502,18 +1653,27 @@ document.addEventListener("DOMContentLoaded", () => {
     const kpiSub = document.getElementById("kpi-evidence-sub");
     if (kpiVal) kpiVal.textContent = data.total_files || (data.manifest ? data.manifest.length : (data.checks ? data.checks.length : 0));
     if (kpiSub) {
-      if (data.all_ok) {
+      if (empty) {
+        kpiSub.innerHTML = "None collected yet";
+        kpiSub.style.color = "";
+      } else if (data.all_ok) {
         kpiSub.innerHTML = "SHA-256 verified";
         kpiSub.style.color = "";
       } else {
-        kpiSub.innerHTML = `<span style="color:#EF4444;font-weight:700">&#9888; ${data.tampered_count || 1} TAMPERED</span>`;
+        kpiSub.innerHTML = `<span style="color:#EF4444;font-weight:700">&#9888; ${tampered} TAMPERED</span>`;
       }
     }
 
     // 3. Update Evidence Integrity Status Banner
     const banner = document.getElementById("evidence-integrity-banner");
     if (banner) {
-      if (data.all_ok) {
+      if (empty) {
+        banner.innerHTML = `
+          <div class="note" style="padding:12px 16px;border-radius:8px">
+            No evidence files in this case yet. Add logs (or start the live lab) and every file is hashed and copied here as it arrives.
+          </div>
+        `;
+      } else if (data.all_ok) {
         banner.innerHTML = `
           <div class="note" style="border-left-color:var(--ok-fg);background:rgba(16,185,129,0.08);color:var(--text);padding:12px 16px;border-radius:8px">
             <span style="color:var(--ok-fg);font-weight:700">&#10004; Cryptographic Verification: 100% Intact</span> &mdash; All ${data.total_files || (data.checks ? data.checks.length : 0)} evidence files match their original SHA-256 manifest. Chain of Custody is tamper-free.
@@ -1527,7 +1687,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 <span>&#9888;&#65039;</span> CRITICAL: EVIDENCE TAMPER DETECTED!
               </div>
               <div style="font-size:0.82rem;color:var(--text);margin-top:4px">
-                ${data.tampered_count || 1} evidence file(s) fail SHA-256 verification against the ingestion manifest. Forensic integrity violation logged to Chain of Custody.
+                ${tampered} evidence file(s) fail SHA-256 verification against the ingestion manifest. Forensic integrity violation logged to Chain of Custody.
               </div>
             </div>
             <button onclick="restoreEvidenceFile('')" class="btn btn-primary" style="background:#10B981;border-color:#10B981;font-weight:700;padding:6px 14px">
@@ -1689,10 +1849,12 @@ document.addEventListener("DOMContentLoaded", () => {
           btnVerify.disabled = false;
           btnVerify.innerHTML = `&#9989; Verify Evidence Now`;
           updateEvidenceUi(data);
-          if (data.all_ok) {
+          if (data.empty) {
+            showForensicToast("No evidence files in this case yet - nothing to verify.", "info");
+          } else if (data.all_ok) {
             showForensicToast("✔ All evidence copies match their SHA-256 manifest! Status: 100% OK.", "success");
           } else {
-            showForensicToast(`⚠️ CRITICAL: ${data.tampered_count || 1} evidence file(s) failed hash verification!`, "danger");
+            showForensicToast(`⚠️ CRITICAL: ${data.tampered_count} evidence file(s) failed hash verification!`, "danger");
           }
         })
         .catch(err => {
@@ -1878,6 +2040,117 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // AI Copilot: Local / Cloud switch
+  let aiMode = (document.querySelector(".ai-switch-btn.on") || {}).dataset?.mode || "cloud";
+  const aiWhere = document.getElementById("ai-where");
+  if (aiWhere) {
+    const switchBtns = aiWhere.querySelectorAll(".ai-switch-btn");
+    const dot = document.getElementById("ai-status-dot");
+    const statusText = document.getElementById("ai-status-text");
+    const sub = document.getElementById("ai-where-sub");
+    const hint = document.getElementById("ai-where-hint");
+    const actions = document.getElementById("ai-local-actions");
+    const btnStart = document.getElementById("btn-ai-local-start");
+    const btnStop = document.getElementById("btn-ai-local-stop");
+    const jobLog = document.getElementById("ai-job-log");
+    const heroModel = document.getElementById("ai-hero-model");
+    let pollTimer = null;
+
+    function renderAi(st) {
+      aiMode = st.mode;
+      switchBtns.forEach(b => {
+        const on = b.dataset.mode === st.mode;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-checked", on ? "true" : "false");
+        b.disabled = false;
+      });
+      const local = st.mode === "local";
+      const side = local ? st.local : st.cloud;
+      const busy = st.job && st.job.running;
+      sub.textContent = local
+        ? "On this computer. No log text leaves the machine."
+        : "Google Gemini in the cloud. Redacted events are sent to Google.";
+      statusText.textContent = busy ? (st.job.action === "start" ? "Starting local AI..." : "Stopping local AI...") : side.message;
+      heroModel.textContent = side.message;
+      dot.className = "ai-dot" + (busy ? " busy" : (side.ready ? " ok" : ""));
+
+      actions.hidden = !(local && st.can_control);
+      btnStart.hidden = !!st.local.ready;
+      btnStop.hidden = !st.local.running;
+      btnStart.disabled = btnStop.disabled = !!busy;
+
+      const out = (st.job && st.job.output) || [];
+      jobLog.hidden = !(local && out.length && (busy || st.job.ok === false || Date.now() / 1000 - (st.job.finished || 0) < 20));
+      jobLog.textContent = out.join("\n");
+      jobLog.scrollTop = jobLog.scrollHeight;
+
+      if (local && !st.local.ready && !busy) {
+        hint.textContent = st.can_control
+          ? "Press Start local AI. The first start downloads the model once (a few GB); after that it starts in seconds."
+          : "Local AI can only be started from the computer that runs ARIXA. Until it runs, the story button gives the rule-based summary.";
+      } else if (!local && !st.cloud.ready) {
+        hint.textContent = "Add GEMINI_API_KEY to src/.env to use the cloud, or switch to Local.";
+      } else {
+        hint.textContent = "";
+      }
+
+      clearTimeout(pollTimer);
+      if (busy) pollTimer = setTimeout(refreshAi, 1000);
+      else if (local && st.local.warming) {
+        dot.className = "ai-dot busy";
+        hint.textContent = "Loading the model into memory now, so the first story is quick.";
+        pollTimer = setTimeout(refreshAi, 2000);
+      }
+    }
+
+    function aiCall(url, body) {
+      return fetch(url, {
+        method: body === undefined ? "GET" : "POST",
+        headers: body === undefined ? {} : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }).then(async r => {
+        const data = await r.json().catch(() => ({ error: `Server returned status ${r.status}` }));
+        if (!r.ok || data.error) throw new Error(data.error || `Server returned status ${r.status}`);
+        return data;
+      });
+    }
+
+    function showError(err) {
+      hint.textContent = err.message || String(err);
+      refreshAi();
+    }
+
+    function refreshAi() {
+      aiCall("/api/ai/state/").then(renderAi).catch(() => {});
+    }
+
+    switchBtns.forEach(b => b.addEventListener("click", () => {
+      if (b.dataset.mode === aiMode) return;
+      switchBtns.forEach(x => x.disabled = true);
+      aiCall("/api/ai/mode/", { mode: b.dataset.mode }).then(renderAi).catch(showError);
+    }));
+    btnStart.addEventListener("click", () => {
+      btnStart.disabled = true;
+      aiCall("/api/ai/local/start/", {}).then(renderAi).catch(showError);
+    });
+    btnStop.addEventListener("click", () => {
+      btnStop.disabled = true;
+      aiCall("/api/ai/local/stop/", {}).then(renderAi).catch(showError);
+    });
+    refreshAi();
+  }
+
+  // The check behind an AI story: cited IDs verified, alerts covered, events read.
+  function aiVerifyHtml(v) {
+    if (!v || !v.cited) return "";
+    const ok = v.verified === v.cited;
+    return `<div class="ai-verify" title="Every event number the AI cited was checked against this case before the story was shown. This checks the citations, not every sentence.">
+      <span class="${ok ? "ai-verify-ok" : "ai-verify-bad"}">${ok ? "&#10003;" : "&#9888;"} ${v.verified}/${v.cited} cited events verified</span>
+      <span>mentions ${v.alerts_cited} of ${v.alerts} alerts</span>
+      <span>read ${v.events_sent} of ${v.events_flagged} flagged events</span>
+    </div>`;
+  }
+
   // AI Copilot Actions
   const btnAiNarrative = document.getElementById("btn-ai-narrative");
   const aiNarrativeResult = document.getElementById("ai-narrative-result");
@@ -1885,8 +2158,9 @@ document.addEventListener("DOMContentLoaded", () => {
   if (btnAiNarrative && aiNarrativeResult) {
     btnAiNarrative.addEventListener("click", () => {
       btnAiNarrative.disabled = true;
-      btnAiNarrative.innerText = "Generating narrative with Gemini...";
-      aiNarrativeResult.innerHTML = '<div style="color:var(--muted)">Querying Gemini AI with redacted tokens (IPs/Users masked)...</div>';
+      const where = aiMode === "local" ? "the local model on this computer" : "Gemini in the cloud";
+      btnAiNarrative.innerText = aiMode === "local" ? "Writing the story locally..." : "Writing the story with Gemini...";
+      aiNarrativeResult.innerHTML = `<div style="color:var(--muted)">Asking ${where} (IPs and usernames masked)...</div>`;
 
       fetch("/api/ai/narrative/", { method: "POST" })
         .then(async r => {
@@ -1913,11 +2187,12 @@ document.addEventListener("DOMContentLoaded", () => {
                     <span><span class="hl-event">#ID</span> Clickable</span>
                   </div>
                 </div>
+                ${aiVerifyHtml(data.verification)}
                 <div class="ai-story-box">
                   ${formatAiIncidentText(data.narrative || data.text || "")}
                 </div>
                 <div class="ailabel" style="margin-top:14px;border-top:1px solid var(--border);padding-top:8px">
-                  &#9888;&#65039; AI-generated &middot; analyst verification required. (Model: ${escapeHtml(data.model || "Gemini")})
+                  &#9888;&#65039; AI-generated &middot; analyst verification required. (Model: ${escapeHtml(data.model || "AI")})
                 </div>
               </div>
             `;
@@ -2108,7 +2383,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function refreshDashboard(hard = false) {
     liveBusy = true;
-    return fetch(window.location.pathname, { credentials: "same-origin" })
+    return fetch(window.location.pathname + window.location.search, { credentials: "same-origin" })
       .then(r => {
         if (!r.ok || r.redirected) throw new Error(`dashboard answered ${r.status}`);
         return r.text();
@@ -2129,6 +2404,8 @@ document.addEventListener("DOMContentLoaded", () => {
           syncSelect(document.getElementById(id), doc.getElementById(id)));
         filterDetectionsLive();                      // keep the analyst's filters on the new rows
         filterOverviewLive();
+        loadAttackOverview();
+        checkAlerts();
         fetchTimelineEvents(!hard);
         return renderInteractiveAttackGraph(!hard);   // hard: rebuild the graph with a fresh layout
       })
@@ -2175,6 +2452,8 @@ document.addEventListener("DOMContentLoaded", () => {
           window.location.reload();
           return;
         }
+        // Live mode opened on an empty case: load the full dashboard as soon as logs arrive.
+        if (document.getElementById("live-waiting") && v.events > 0) { window.location.replace("/"); return; }
         if (caseVersion === null) { caseVersion = v.version; knownDetections = v.detections; return; }
         if (v.version === caseVersion || livePaused || analysisRunning()) return;
         if (!hasCase) {                              // empty start page: open the dashboard once data exists
@@ -2223,6 +2502,228 @@ document.addEventListener("DOMContentLoaded", () => {
   setInterval(pollCase, LIVE_POLL_MS);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) pollCase(); });
   pollCase();
+  // ---------------------------------------------------------------------------
+  // The attack at a glance (Overview, below the attack graph):
+  //   ATT&CK matrix  every technique ARIXA checks, by tactic; the ones that fired are lit
+  //   Attack path    per incident: attacker -> host -> account -> what they did, step by step
+  // Clicking a technique or a step opens the Timeline with exactly those events.
+  // ---------------------------------------------------------------------------
+  const ATK_SEV = { CRITICAL: "#EF4444", HIGH: "#F97316", WARN: "#EAB308", INFO: "#3B82F6" };
+  const ATK_ICON = { attacker: "\uD83D\uDEA8", internal: "\uD83C\uDFE2", host: "\uD83D\uDCBB", shell: "\uD83D\uDC1A",
+                     account: "\uD83D\uDC64", privileged: "\uD83D\uDC51", impact: "\uD83D\uDCA5" };
+  const atkSets = [];               // index -> {ids, label}, used by the click handlers
+  let lastAttackJson = "";
+
+  function atkTime(t) { return t ? t.replace("T", " ").replace("Z", "") : ""; }
+  function atkShort(t) { return t ? t.slice(11, 19) : ""; }
+  function atkSet(ids, label) { atkSets.push({ ids, label }); return atkSets.length - 1; }
+
+  window.showAttackEvents = function(i) {
+    const set = atkSets[i];
+    if (!set || !set.ids.length) return;
+    // Show exactly these events: the other filters would hide some of them.
+    if (searchInput) searchInput.value = "";
+    if (ipSelect) ipSelect.value = "";
+    if (userSelect) userSelect.value = "";
+    if (sourceSelect) sourceSelect.value = "";
+    activeSeverities = [];
+    sevPills.forEach(p => p.classList.remove("active"));
+    detectionFilter = { ids: set.ids, label: set.label };
+    const nav = document.querySelector('.nav-item[data-tab="timeline"]');
+    if (nav) nav.click(); else fetchTimelineEvents();
+    window.scrollTo({ top: 0 });
+  };
+
+  function renderAttackMatrix(matrix) {
+    const box = document.getElementById("attack-matrix");
+    if (!box) return;
+    box.innerHTML = matrix.map(col => `
+      <div class="atk-col ${col.fired ? "has-hits" : ""}">
+        <div class="atk-tactic" title="${escapeHtml(col.meaning)}">
+          <div class="atk-tactic-name">${escapeHtml(col.name)}</div>
+          <div class="atk-tactic-meta">${col.id} &middot; ${col.fired}/${col.techniques.length} fired</div>
+        </div>
+        ${col.techniques.map(t => t.fired ? `
+          <button type="button" class="atk-tech lit" style="--c:${ATK_SEV[t.severity] || ATK_SEV.INFO}"
+                  onclick="showAttackEvents(${atkSet(t.detection_ids, `${t.id} ${t.name}`)})"
+                  title="${escapeHtml(t.titles.join(" \u00b7 "))}">
+            <span class="atk-tech-id">${t.id}</span>
+            <span class="atk-tech-name">${escapeHtml(t.name)}</span>
+            <span class="atk-tech-hits"><span class="sev sev-${t.severity.toLowerCase()}">${t.severity}</span>
+              ${t.events.toLocaleString()} event${t.events === 1 ? "" : "s"}</span>
+          </button>` : `
+          <div class="atk-tech" title="Checked; not seen in this case">
+            <span class="atk-tech-id">${t.id}</span>
+            <span class="atk-tech-name">${escapeHtml(t.name)}</span>
+          </div>`).join("")}
+      </div>`).join("");
+  }
+
+  function renderAttackPath(path) {
+    const box = document.getElementById("attack-path");
+    if (!box) return;
+    if (!path.incidents.length) {
+      box.innerHTML = '<div class="atk-empty">No detections yet. The path appears here as soon as a rule fires.</div>';
+      return;
+    }
+    const steps = path.steps;
+    box.innerHTML = path.incidents.map((inc, k) => {
+      const chain = inc.chain.map(n => {
+        const s = steps[n.step];
+        return `<button type="button" class="atk-node atk-${n.kind}" title="Step ${inc.steps.indexOf(n.step) + 1}: ${escapeHtml(s.action)}"
+                  onclick="showAttackEvents(${atkSet([s.detection_id], `Step: ${s.action}`)})">
+                  <span>${ATK_ICON[n.kind] || ""}</span> ${escapeHtml(n.label)}</button>`;
+      }).join('<span class="atk-arrow">&rarr;</span>');
+      const rows = inc.steps.map((i, n) => {
+        const s = steps[i];
+        const where = [s.ip ? `from <b>${escapeHtml(s.ip)}</b>` : "", `on <b>${escapeHtml(s.host)}</b>`,
+                       s.user ? `as <b>${escapeHtml(s.user)}</b>` : "", s.run_as && s.run_as !== s.user ? `&rarr; <b>${escapeHtml(s.run_as)}</b>` : ""]
+                      .filter(Boolean).join(" ");
+        return `
+          <button type="button" class="atk-step" style="--c:${ATK_SEV[s.severity] || ATK_SEV.INFO}"
+                  onclick="showAttackEvents(${atkSet([s.detection_id], `Step ${n + 1}: ${s.action}`)})">
+            <span class="atk-step-no">${n + 1}</span>
+            <span class="atk-step-time" title="${atkTime(s.time)} UTC">${atkShort(s.time)}</span>
+            <span class="atk-step-what"><b>${escapeHtml(s.action)}</b><span class="atk-step-where">${where}</span></span>
+            <span class="atk-step-tags">
+              ${s.tactic ? `<span class="atk-tag">${escapeHtml(s.tactic)}</span>` : ""}
+              <span class="mitre">${escapeHtml(s.mitre || "")}</span>
+              <span class="sev sev-${s.severity.toLowerCase()}">${s.severity}</span>
+              <span class="atk-step-events">${s.events.toLocaleString()} ev</span>
+            </span>
+          </button>`;
+      }).join("");
+      return `
+        <div class="card atk-incident" style="--c:${ATK_SEV[inc.severity] || ATK_SEV.INFO}">
+          <div class="atk-incident-head">
+            <span class="atk-incident-title">Incident ${k + 1}</span>
+            <span class="sev sev-${inc.severity.toLowerCase()}">${inc.severity}</span>
+            <span class="atk-incident-meta">${atkTime(inc.start)} &rarr; ${atkTime(inc.end)} UTC &middot; ${inc.steps.length} step${inc.steps.length === 1 ? "" : "s"}</span>
+          </div>
+          <div class="atk-chain">${chain}</div>
+          <div class="atk-steps">${rows}</div>
+        </div>`;
+    }).join("");
+  }
+
+  function loadAttackOverview() {
+    if (!document.getElementById("attack-matrix")) return Promise.resolve();
+    return fetch("/api/attack-overview/")
+      .then(r => r.json())
+      .then(data => {
+        const json = JSON.stringify(data);
+        if (json === lastAttackJson) return;          // live refresh with nothing new
+        lastAttackJson = json;
+        atkSets.length = 0;
+        renderAttackMatrix(data.matrix);
+        renderAttackPath(data.path);
+      })
+      .catch(err => {
+        console.error("Attack overview:", err);
+        const box = document.getElementById("attack-path");
+        if (box && !lastAttackJson) box.innerHTML = '<div class="atk-empty">Could not load the attack path.</div>';
+      });
+  }
+  loadAttackOverview();
+
+  // ---------------------------------------------------------------------------
+  // Live alerts: a browser notification when a new serious detection appears (the server
+  // itself posts to Slack / Discord, so that works with no browser open at all).
+  // ---------------------------------------------------------------------------
+  const ALERT_RANK = { INFO: 0, WARN: 1, HIGH: 2, CRITICAL: 3 };
+  const HOOK_NAME = { slack: "Slack", discord: "Discord", webhook: "Webhook" };
+  let alertSettings = null, alertKeys = null;          // keys already seen; null until the first look
+  const canNotify = () => "Notification" in window;
+  const browserAlertsOn = () => canNotify() && Notification.permission === "granted"
+                                && localStorage.getItem("arixa_browser_alerts") === "on";
+
+  function alertsUi() {
+    const chip = document.getElementById("chip-alerts");
+    const bState = document.getElementById("alerts-browser-state");
+    const bBtn = document.getElementById("btn-alerts-browser");
+    const hState = document.getElementById("alerts-hook-state");
+    const tBtn = document.getElementById("btn-alerts-test");
+    if (!chip) return;
+    const level = alertSettings ? alertSettings.min_severity : "CRITICAL";
+    const hookOn = alertSettings && alertSettings.configured;
+    const on = browserAlertsOn();
+    chip.classList.toggle("ok", on || !!hookOn);
+    chip.innerHTML = `&#128276; Alerts: ${on || hookOn ? "on" : "off"}`;
+    if (!canNotify()) { bState.textContent = "Not supported by this browser"; bBtn.disabled = true; }
+    else if (Notification.permission === "denied") { bState.textContent = "Blocked: allow notifications for this site in the browser"; bBtn.disabled = true; }
+    else { bState.textContent = on ? `On: ${level} alerts pop up` : "Off"; bBtn.disabled = false; bBtn.textContent = on ? "Turn off" : "Turn on"; }
+    if (hState) hState.textContent = hookOn ? `${HOOK_NAME[alertSettings.kind] || "Webhook"}: ${level} alerts are sent` : "Not set up: add ARIXA_ALERT_WEBHOOK to src/.env";
+    if (tBtn) tBtn.disabled = !hookOn;
+  }
+
+  function popAlerts(list) {
+    const worst = list.reduce((w, a) => (ALERT_RANK[a.severity] > ALERT_RANK[w] ? a.severity : w), "INFO");
+    const body = list.slice(0, 3).map(a => `${a.title}${a.source_ip ? " from " + a.source_ip : ""}${a.mitre ? " (" + a.mitre + ")" : ""}`).join("\n")
+               + (list.length > 3 ? `\n+${list.length - 3} more` : "");
+    try {
+      const n = new Notification(`ARIXA: ${list.length} new ${worst} alert${list.length === 1 ? "" : "s"}`,
+                                 { body, tag: "arixa-alert", requireInteraction: worst === "CRITICAL" });
+      n.onclick = () => {
+        window.focus();
+        const nav = document.querySelector('.nav-item[data-tab="detections"]');
+        if (nav) nav.click();
+        n.close();
+      };
+    } catch (err) { console.warn("Notification:", err); }
+  }
+
+  function checkAlerts() {
+    return fetch("/api/alerts/")
+      .then(r => r.json())
+      .then(data => {
+        alertSettings = data.settings;
+        alertsUi();
+        const keys = new Set(data.alerts.map(a => a.key));
+        if (alertKeys === null) { alertKeys = keys; return; }      // first look: nothing counts as new
+        const floor = ALERT_RANK[alertSettings.min_severity] ?? 3;
+        const fresh = data.alerts.filter(a => !alertKeys.has(a.key) && (ALERT_RANK[a.severity] ?? 0) >= floor);
+        alertKeys = keys;
+        if (fresh.length && browserAlertsOn()) popAlerts(fresh);
+      })
+      .catch(() => {});
+  }
+
+  (function alertsPanel() {
+    const chip = document.getElementById("chip-alerts"), pop = document.getElementById("alerts-pop");
+    if (!chip || !pop) return;
+    const show = open => { pop.hidden = !open; chip.setAttribute("aria-expanded", String(open)); };
+    chip.addEventListener("click", ev => { ev.stopPropagation(); show(pop.hidden); });
+    document.addEventListener("click", ev => { if (!pop.hidden && !pop.contains(ev.target) && ev.target !== chip) show(false); });
+    document.addEventListener("keydown", ev => { if (ev.key === "Escape") show(false); });
+
+    document.getElementById("btn-alerts-browser").addEventListener("click", () => {
+      if (browserAlertsOn()) {
+        localStorage.setItem("arixa_browser_alerts", "off");
+        alertsUi();
+        return;
+      }
+      Notification.requestPermission().then(p => {
+        localStorage.setItem("arixa_browser_alerts", p === "granted" ? "on" : "off");
+        alertsUi();
+        if (p === "granted") showForensicToast("Browser alerts on: new alerts pop up even when this tab is in the background.", "success");
+      });
+    });
+
+    document.getElementById("btn-alerts-test").addEventListener("click", ev => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Sending...";
+      const token = (document.querySelector('meta[name="csrf-token"]') || {}).content || "";
+      fetch("/api/alerts/test/", { method: "POST", headers: { "X-CSRFToken": token }, credentials: "same-origin" })
+        .then(r => r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` })))
+        .then(res => showForensicToast(res.ok ? `Test alert sent to ${HOOK_NAME[res.kind] || "the webhook"}. Check the channel.`
+                                              : `Test alert failed: ${res.error}`, res.ok ? "success" : "danger"))
+        .catch(err => showForensicToast("Test alert failed: " + err.message, "danger"))
+        .finally(() => { btn.textContent = "Send test"; alertsUi(); });
+    });
+  })();
+  checkAlerts();
+
 });
 
 // Format AI Narrative with colorful highlights (Yellow IP, Red Users/Threats, Clickable Events)
@@ -2311,7 +2812,9 @@ document.addEventListener("DOMContentLoaded", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ source }),
       })
-        .then(r => r.json())
+        .then(r => r.json().catch(() => {
+          throw new Error(`the server failed (HTTP ${r.status}); nothing was changed, see the server log`);
+        }))
         .then(data => {
           if (data.error) throw new Error(data.error);
           const msg = data.unchanged ? `${source}: already consistent.`
@@ -2361,4 +2864,81 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// Timeline: floating "go to bottom" / "back to top" buttons
+//   - near the top: the down arrow is always there
+//   - at the bottom: the up arrow is always there
+//   - in between: both appear while scrolling and stay 5 s after it stops
+//     (longer while the mouse or keyboard focus is on them)
+// ---------------------------------------------------------------------------
+document.addEventListener("DOMContentLoaded", () => {
+  const box = document.getElementById("tl-jump");
+  if (!box) return;
+  const up = document.getElementById("tl-jump-top");
+  const down = document.getElementById("tl-jump-bottom");
+  const EDGE = 300;          // px from the top / bottom that counts as "at the edge"
+  const LINGER_MS = 5000;    // how long the buttons stay after scrolling stops
+  let hideTimer = null, holding = false;
+
+  const pageHeight = () => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+  const timelineOpen = () => {           // looked up each time: live refreshes replace the tab
+    const pane = document.getElementById("tab-timeline");
+    return !!pane && pane.style.display !== "none" && pane.offsetParent !== null;
+  };
+
+  function update(fromScroll) {
+    if (!timelineOpen()) { box.hidden = true; return; }
+    const y = window.scrollY, max = pageHeight() - window.innerHeight;
+    if (max < EDGE) { box.hidden = true; return; }     // too short to need it
+    // "At the top/bottom" also needs the first/last event to be loaded (the table is paged).
+    const pager = window.timelinePager;
+    const atTop = y < EDGE && (!pager || pager.atStart());
+    const atBottom = y > max - EDGE && (!pager || pager.atEnd());
+    box.hidden = false;
+    up.hidden = atTop;
+    down.hidden = atBottom;
+    clearTimeout(hideTimer);
+    if (atTop || atBottom) { box.classList.remove("is-faded"); return; }
+    if (fromScroll) box.classList.remove("is-faded");
+    hideTimer = setTimeout(() => { if (!holding) box.classList.add("is-faded"); }, LINGER_MS);
+  }
+
+  function jump(top) {
+    const pager = window.timelinePager;
+    const loaded = pager && !(top ? pager.atStart() : pager.atEnd());
+    // When the oldest/newest events are not loaded yet, load them first, then jump there.
+    const ready = pager ? (top ? pager.jumpStart() : pager.jumpEnd()) : Promise.resolve();
+    ready.then(() => {
+      const target = top ? 0 : pageHeight();
+      // Smooth for short trips; a long way (or freshly loaded rows) jumps straight there.
+      const far = !loaded || Math.abs(target - window.scrollY) > window.innerHeight * 12;
+      window.scrollTo({ top: target, behavior: far ? "auto" : "smooth" });
+      setTimeout(() => update(false), 60);
+    });
+  }
+
+  up.addEventListener("click", () => jump(true));
+  down.addEventListener("click", () => jump(false));
+  box.addEventListener("mouseenter", () => { holding = true; box.classList.remove("is-faded"); });
+  box.addEventListener("mouseleave", () => { holding = false; update(false); });
+  box.addEventListener("focusin", () => { holding = true; box.classList.remove("is-faded"); });
+  box.addEventListener("focusout", () => { holding = false; update(false); });
+
+  // At most one check per 150 ms: measuring a page of thousands of rows on every scroll event
+  // would make long scrolls stutter. A timer (not requestAnimationFrame) so it also runs in
+  // background tabs.
+  let pending = null;
+  window.addEventListener("scroll", () => {
+    if (!pending) pending = setTimeout(() => { pending = null; update(true); }, 150);
+  }, { passive: true });
+  window.addEventListener("resize", () => update(false));
+  // Tab changes: re-check once the new tab is shown.
+  document.addEventListener("click", ev => {
+    if (ev.target.closest("[data-tab]")) setTimeout(() => update(false), 50);
+  });
+  update(false);
+
 });

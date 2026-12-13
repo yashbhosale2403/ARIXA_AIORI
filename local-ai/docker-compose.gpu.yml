@@ -1,0 +1,10 @@
+# Adds the NVIDIA GPU to the local AI container (about 10x faster than the CPU).
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

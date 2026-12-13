@@ -51,3 +51,6 @@
 .r-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 7px; vertical-align: 1px; }
 .r-dot.on { background: var(--ok-fg); }
 .start-open { margin-top: 4px; }
+.start-lab-link { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border);
+  font-size: 0.86rem; font-weight: 600; color: var(--accent); text-decoration: none; }
+.start-lab-link:hover { text-decoration: underline; }

@@ -148,8 +148,13 @@ def rule_brute_force(events):
 
 def rule_privilege_escalation(events, suspicious_logins):
     """R7: the same user runs sudo on the same host soon after a suspicious login."""
-    found = []
+    found, seen = [], set()
     for login in suspicious_logins:
+        # One login can be both a guessed password (R2) and a lateral move (R6): check it once.
+        key = login.get("id", id(login))
+        if key in seen:
+            continue
+        seen.add(key)
         sudos = [e for e in events
                  if e.get("kind") == "sudo" and e["username"] == login["username"]
                  and e.get("host") == login.get("host")

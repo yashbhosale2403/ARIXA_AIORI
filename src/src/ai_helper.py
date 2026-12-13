@@ -1,8 +1,13 @@
 """
-ai_helper.py - OPTIONAL Gemini helper. The tool works fully without it.
+ai_helper.py - OPTIONAL AI helper. The tool works fully without it.
 
-Safety rules built in:
-  * Off unless GEMINI_API_KEY is set (in the environment or in a .env file).
+Two places the AI can run, picked with the Local / Cloud switch on the dashboard:
+  * "local" - an Ollama model in a Docker container on this computer (src/local_ai.py).
+              Nothing leaves the machine. If it fails we use the rule-based result,
+              never the cloud.
+  * "cloud" - Google Gemini, only if GEMINI_API_KEY is set (environment or .env file).
+
+Safety rules built in (both modes):
   * IPs and usernames are replaced with tokens (IP_1, USER_2) BEFORE anything is
     sent, and mapped back locally afterwards.
   * Only small pieces are sent (flagged events or gap lines), never whole logs.
@@ -18,9 +23,10 @@ import os
 import re
 
 import config
-from src import database, evidence, normalize, report
+from src import database, evidence, local_ai, normalize, report
 
 PLACEHOLDER_KEYS = {"", "your_key_here"}
+MODES = ("local", "cloud")
 
 
 # ---------------------------------------------------------------------------
@@ -43,15 +49,47 @@ def get_api_key():
     return None if key in PLACEHOLDER_KEYS else key
 
 
-def status() -> tuple[bool, str]:
-    """(enabled, message) - e.g. (False, 'AI: disabled (no key)')."""
+def cloud_status() -> tuple[bool, str]:
     if not get_api_key():
-        return False, "AI: disabled (no key)"
+        return False, "Cloud AI: no GEMINI_API_KEY set"
     try:
         from google import genai  # noqa: F401
     except ImportError:
-        return False, "AI: disabled (google-genai not installed)"
-    return True, f"AI: enabled (model {config.AI_MODEL}, fallback {config.AI_FALLBACK_MODEL})"
+        return False, "Cloud AI: google-genai not installed"
+    return True, f"Cloud AI: {config.AI_MODEL} (fallback {config.AI_FALLBACK_MODEL})"
+
+
+def _mode_path():
+    return config.OUTPUT_DIR / "ai_mode.txt"
+
+
+def get_mode() -> str:
+    """'local' or 'cloud': the saved switch, else AI_MODE from .env, else cloud."""
+    try:
+        saved = _mode_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        saved = ""
+    if saved not in MODES:
+        saved = (os.environ.get("AI_MODE") or _read_env_file().get("AI_MODE", "")).strip().lower()
+    return saved if saved in MODES else "cloud"
+
+
+def set_mode(mode: str, who: str = "") -> str:
+    if mode not in MODES:
+        raise ValueError("mode must be 'local' or 'cloud'")
+    old = get_mode()
+    config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    _mode_path().write_text(mode + "\n", encoding="utf-8")
+    if old != mode:
+        evidence.log_custody("AI_MODE_CHANGED", {"from": old, "to": mode, "by": who or "unknown"})
+    return mode
+
+
+def status() -> tuple[bool, str]:
+    """(enabled, message) for the place the Local / Cloud switch points at."""
+    if get_mode() == "local":
+        return local_ai.ready()
+    return cloud_status()
 
 
 # ---------------------------------------------------------------------------
@@ -92,11 +130,37 @@ def _redactor_for(conn) -> Redactor:
 
 
 # ---------------------------------------------------------------------------
-# The one place that talks to Gemini
+# The one place that talks to a model
 # ---------------------------------------------------------------------------
+def _ask(prompt: str, feature: str):
+    """Send to the model the switch points at. A local failure never goes to the cloud."""
+    if get_mode() == "local":
+        return _ask_local(prompt, feature)
+    return _ask_gemini(prompt, feature)
+
+
+def _ask_local(prompt: str, feature: str):
+    """Same contract as _ask_gemini, but the prompt never leaves this computer."""
+    ok, _ = local_ai.ready()
+    if not ok:
+        return None
+    model = local_ai.model()
+    evidence.log_custody("AI_CALL", {"feature": feature, "model": model, "where": "local",
+                                     "prompt_sha256": evidence.sha256_text(prompt)})
+    try:
+        data = json.loads(local_ai.generate(prompt))
+        if isinstance(data, dict):
+            data["_model"] = f"{model} (local)"
+            return data
+    except Exception as exc:                         # stopped, timeout, bad JSON...
+        evidence.log_custody("AI_CALL_FAILED", {"feature": feature, "model": model,
+                                                "where": "local", "error": type(exc).__name__})
+    return None
+
+
 def _ask_gemini(prompt: str, feature: str):
     """Send a prompt, expect JSON back. Returns a parsed dict, or None on ANY problem."""
-    enabled, _ = status()
+    enabled, _ = cloud_status()
     if not enabled:
         return None
     try:
@@ -112,7 +176,7 @@ def _ask_gemini(prompt: str, feature: str):
 
     for model in (config.AI_MODEL, config.AI_FALLBACK_MODEL):
         # Record the call BEFORE sending: model + hash of the exact prompt text.
-        evidence.log_custody("AI_CALL", {"feature": feature, "model": model,
+        evidence.log_custody("AI_CALL", {"feature": feature, "model": model, "where": "cloud",
                                          "prompt_sha256": evidence.sha256_text(prompt)})
         try:
             response = client.models.generate_content(
@@ -124,23 +188,69 @@ def _ask_gemini(prompt: str, feature: str):
                 data["_model"] = model
                 return data
         except Exception as exc:                     # network, quota, bad JSON, retired model...
-            evidence.log_custody("AI_CALL_FAILED", {"feature": feature, "model": model,
+            evidence.log_custody("AI_CALL_FAILED", {"feature": feature, "model": model, "where": "cloud",
                                                     "error": type(exc).__name__})
     return None
 
 
-def _flagged_lines(conn, redactor: Redactor) -> tuple[list[str], set]:
+SEV_RANK = {"CRITICAL": 0, "HIGH": 1, "WARN": 2, "INFO": 3}
+
+
+def pick_story_events(detections: list, events_by_id: dict, limit: int) -> list[int]:
+    """
+    Which flagged events the model sees (at most `limit`), so the story is complete:
+      1. every alert's first and last event (the last is often the one that matters:
+         the successful login after the failures, the last shell command), worst alerts first;
+      2. then the newest flagged events, so the end of the attack is never cut off.
+    Returned in time order.
+    """
+    chosen: list[int] = []
+
+    def add(event_id):
+        if event_id in events_by_id and event_id not in chosen and len(chosen) < limit:
+            chosen.append(event_id)
+
+    ordered = sorted(detections, key=lambda d: (SEV_RANK.get(d["severity"], 9),
+                                                 -max((events_by_id[i]["id"] for i in d["event_ids"]
+                                                       if i in events_by_id), default=0)))
+    for d in ordered:
+        ids = sorted((i for i in d["event_ids"] if i in events_by_id),
+                     key=lambda i: (events_by_id[i]["timestamp_utc"], i))
+        if ids:
+            add(ids[0])
+            add(ids[-1])
+    for e in sorted(events_by_id.values(), key=lambda e: (e["timestamp_utc"], e["id"]), reverse=True):
+        add(e["id"])
+    return sorted(chosen, key=lambda i: (events_by_id[i]["timestamp_utc"], i))
+
+
+def _flagged_lines(conn, redactor: Redactor, detections=None) -> tuple[list[str], set]:
     """Flagged events as short redacted text lines, plus the set of their IDs."""
-    events = database.get_events_by_ids(conn, database.flagged_event_ids(conn))
-    events = events[:config.AI_MAX_EVENTS]
+    detections = database.get_detections(conn) if detections is None else detections
+    events = {e["id"]: e for e in database.get_events_by_ids(conn, database.flagged_event_ids(conn))}
+    picked = [events[i] for i in pick_story_events(detections, events, config.AI_MAX_EVENTS)]
     lines = [redactor.redact(f"[#{e['id']}] {e['timestamp_utc']} {e['severity']} "
-                             f"{e['source_file']}: {e['event_summary']}") for e in events]
-    return lines, {e["id"] for e in events}
+                             f"{e['source_file']}: {e['event_summary']}") for e in picked]
+    return lines, {e["id"] for e in picked}
+
+
+def verification(cited: set, sent: set, detections: list, flagged_total: int) -> dict:
+    """The numbers shown next to an AI story. Every cited ID was checked against the case."""
+    alerts_cited = sum(1 for d in detections if cited & set(d["event_ids"]))
+    return {"cited": len(cited), "verified": len(cited & sent), "alerts": len(detections),
+            "alerts_cited": alerts_cited, "events_sent": len(sent), "events_flagged": flagged_total}
 
 
 # ---------------------------------------------------------------------------
 # Feature 1: "Explain this incident"
 # ---------------------------------------------------------------------------
+def bracket_citations(text: str) -> str:
+    """Turn bare "#12" citations into "[#12]"; text already inside [...] is left as it is."""
+    parts = re.split(r"(\[[^\]]*\])", text)
+    return "".join(part if part.startswith("[") else re.sub(r"(?<![\w#])#(\d+)\b", r"[#\1]", part)
+                   for part in parts)
+
+
 def explain_incident(conn) -> dict:
     """
     Returns {"source": "ai"|"rule-based", "text": ..., "model": ...}.
@@ -148,11 +258,15 @@ def explain_incident(conn) -> dict:
     """
     fallback = {"source": "rule-based", "text": report.rule_based_summary(conn), "model": None}
     redactor = _redactor_for(conn)
-    lines, valid_ids = _flagged_lines(conn, redactor)
+    all_detections = database.get_detections(conn)
+    lines, valid_ids = _flagged_lines(conn, redactor, all_detections)
     if not lines:
         return fallback
-    detections = [redactor.redact(f"{d['severity']} {d['title']} ({d['mitre']}): {d['description']}")
-                  for d in database.get_detections(conn)]
+    detections = []
+    for d in all_detections:
+        key = sorted(set(d["event_ids"]) & valid_ids)
+        refs = f" Events: {', '.join(f'#{i}' for i in key[:6])}{' ...' if len(key) > 6 else ''}." if key else ""
+        detections.append(redactor.redact(f"{d['severity']} {d['title']} ({d['mitre']}): {d['description']}{refs}"))
 
     prompt = (
         "You are assisting a defensive security analyst. Below are already-flagged events "
@@ -160,27 +274,37 @@ def explain_incident(conn) -> dict:
         "by tokens such as IP_1 and USER_1 - keep the tokens exactly as written).\n"
         "Write a short plain-English incident narrative (120-250 words) in time order. "
         "Every factual sentence must cite event IDs in the form [#12]. Use ONLY IDs that "
-        "appear below. Do not invent events.\n"
+        "appear below. Do not invent events. Mention every detection, and end with the "
+        "latest thing the attacker did.\n"
         'Reply as JSON: {"narrative": "..."}\n\n'
         "DETECTIONS:\n" + "\n".join(detections) + "\n\nFLAGGED EVENTS:\n" + "\n".join(lines))
 
-    data = _ask_gemini(prompt, "explain_incident")
+    data = _ask(prompt, "explain_incident")
     narrative = data.get("narrative") if data else None
     if not isinstance(narrative, str) or not narrative.strip():
         return fallback
 
-    # Collect every ID, including grouped citations like [#8, #9].
+    # Smaller (local) models often write "#12" instead of "[#12]": bracket those, then collect
+    # every ID, including grouped citations like [#8, #9]. The rule stays the same either way:
+    # every cited ID must be a real flagged event.
+    narrative = bracket_citations(narrative)
     cited = {int(x) for group in re.findall(r"\[(#[^\]]*)\]", narrative)
              for x in re.findall(r"#\s*(\d+)", group)}
     if not cited or not cited.issubset(valid_ids):  # unknown or missing IDs -> discard
+        evidence.log_custody("AI_ANSWER_REJECTED", {
+            "feature": "explain_incident", "model": data["_model"],
+            "reason": "no event IDs cited" if not cited else "cited events that are not flagged",
+            "unknown_ids": sorted(cited - valid_ids)[:20]})
         return fallback
 
     text = redactor.unredact(narrative)
-    result = {"source": "ai", "text": text, "model": data["_model"]}
+    check = verification(cited, valid_ids, all_detections, len(database.flagged_event_ids(conn)))
+    result = {"source": "ai", "text": text, "model": data["_model"], "verification": check}
     config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     config.AI_SUMMARY_PATH.write_text(json.dumps({
         "label": report.AI_LABEL, "model": data["_model"], "generated_utc": evidence.now_utc_iso(),
-        "narrative": text, "cited_event_ids": sorted(cited)}, indent=2), encoding="utf-8")
+        "narrative": text, "cited_event_ids": sorted(cited), "verification": check}, indent=2),
+        encoding="utf-8")
     return result
 
 
@@ -246,7 +370,7 @@ def natural_language_search(conn, question: str) -> dict:
         "Key flagged events for context:\n" + "\n".join(lines) +
         "\n\nQUESTION: " + redactor.redact(question))
 
-    data = _ask_gemini(prompt, "natural_language_search")
+    data = _ask(prompt, "natural_language_search")
     if data is None:
         return {"ok": False, "filter": None, "results": [],
                 "message": "AI did not return a usable answer - use the normal filters instead."}
@@ -279,7 +403,7 @@ def suggest_gap_regex(conn, max_lines: int = 10) -> list[dict]:
         'Reply as JSON: {"suggestions": [{"line": 0, "likely_format": "...", '
         '"regex": "...", "explanation": "..."}]}\n\n' + "\n".join(numbered))
 
-    data = _ask_gemini(prompt, "gap_regex_helper")
+    data = _ask(prompt, "gap_regex_helper")
     if not data or not isinstance(data.get("suggestions"), list):
         return []
     out = []

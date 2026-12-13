@@ -10,8 +10,11 @@ from pathlib import Path
 from django.contrib.auth import authenticate, login, logout
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import csrf_exempt
 
+from . import firebase_auth
 from .context_processors import asset_version
 
 import config
@@ -24,6 +27,7 @@ from src import (
     evidence,
     exports,
     labctl,
+    local_ai,
     live,
     normalize,
     parsers,
@@ -48,13 +52,6 @@ DEMO_ANALYSTS = {
         "name": "Sarah Miller, GCFA",
         "icon": "🛡️",
     },
-    "analyst": {
-        "password": "admin",
-        "role": "Lead Incident Responder",
-        "clearance": "Level 3 (Full DFIR)",
-        "name": "Alex Chen, CISSP",
-        "icon": "👤",
-    },
     "demo": {
         "password": "admin",
         "role": "Field Investigator",
@@ -65,9 +62,13 @@ DEMO_ANALYSTS = {
 }
 
 
+RETIRED_DEMO_USERS = ("analyst",)
+
+
 def _ensure_demo_users():
     try:
         from django.contrib.auth.models import User
+        User.objects.filter(username__in=RETIRED_DEMO_USERS).delete()   # admin/admin is the demo
         for uname, info in DEMO_ANALYSTS.items():
             user = User.objects.filter(username=uname).first()
             if not user:
@@ -124,7 +125,7 @@ def _get_case_context(conn, request=None):
     stats = database.stats(conn)
     detections = database.get_detections(conn)
     checks = evidence.verify(log=False)   # status only: a page view must not add custody lines
-    all_ok = bool(checks and all(c["status"] == "OK" for c in checks))
+    all_ok = all(c["status"] == "OK" for c in checks)   # an empty case is "no evidence yet", not tampered
 
     crit_high = sum(1 for d in detections if d.get("severity") in ("CRITICAL", "HIGH"))
     all_ips = database.distinct_values(conn, "source_ip")
@@ -183,7 +184,7 @@ def _get_case_context(conn, request=None):
     # Validation and benchmarks
     scorecard = None
     try:
-        scorecard = validate.run()
+        scorecard = validate.run_isolated()   # own process: never moves this server's case paths
     except Exception as e:
         scorecard = {"error": str(e), "scenarios": []}
 
@@ -212,6 +213,7 @@ def _get_case_context(conn, request=None):
         "detections": detections,
         "checks": checks,
         "all_ok": all_ok,
+        "tampered_count": sum(1 for c in checks if c["status"] != "OK"),
         "crit_high_count": crit_high,
         "all_ips": all_ips,
         "all_users": all_users,
@@ -219,6 +221,7 @@ def _get_case_context(conn, request=None):
         "timezones": TIMEZONES,
         "ai_enabled": ai_enabled,
         "ai_msg": ai_msg,
+        "ai_state": _ai_state(request) if request else None,
         "ai_summary": ai_summary,
         "kill_chain": kc,
         "attack_graph_dot": dot,
@@ -248,7 +251,9 @@ def login_view(request):
         return redirect(next_url)
 
     error = None
-    if request.method == "POST":
+    if request.method == "POST" and not firebase_auth.demo_login_enabled():
+        error = "Password sign-in is switched off on this server. Use Firebase sign-in."
+    elif request.method == "POST":
         username = request.POST.get("username", "").strip()
         password = request.POST.get("password", "").strip()
 
@@ -302,8 +307,65 @@ def login_view(request):
         "next_url": next_url,
         "demo_analysts": DEMO_ANALYSTS,
         "utc_now": evidence.now_utc_iso(),
+        "demo_login": firebase_auth.demo_login_enabled(),
+        "firebase_config": firebase_auth.web_config(),
+        "firebase_open": firebase_auth.open_registration(),
+        "firebase_sdk": firebase_auth.SDK_VERSION,
     }
     return render(request, "forensics/login.html", context)
+
+
+@require_POST
+def firebase_login_view(request):
+    """The login page posts the Firebase ID token here (CSRF-protected). A verified, allow-listed
+    email gets the same analyst session as a password login, and the sign-in is written to the
+    chain-of-custody log."""
+    try:
+        body = json.loads(request.body or b"{}")
+    except (ValueError, TypeError):
+        body = {}
+    try:
+        who = firebase_auth.check(str(body.get("idToken") or ""))
+    except firebase_auth.FirebaseLoginError as exc:
+        evidence.log_custody("ANALYST_LOGIN_REFUSED", {"method": "firebase", "reason": str(exc),
+                                                       "ip": _get_client_ip(request)})
+        return JsonResponse({"error": str(exc)}, status=403)
+
+    from django.contrib.auth.models import User
+    username = f"firebase:{who['uid']}"[:150]
+    user, first_time = User.objects.get_or_create(username=username)
+    if first_time:
+        evidence.log_custody("ANALYST_REGISTERED", {
+            "username": who["email"], "method": "firebase", "provider": who["provider"],
+            "firebase_uid": who["uid"], "ip": _get_client_ip(request),
+        })
+    changed = False
+    if user.email != who["email"]:
+        user.email, changed = who["email"], True
+    if user.has_usable_password():
+        user.set_unusable_password()       # Firebase accounts never sign in with a Django password
+        changed = True
+    if changed:
+        user.save()
+    login(request, user)                   # new session key: no session fixation
+
+    role, clearance = "Forensic Investigator", "Level 3 (Standard DFIR)"
+    request.session["analyst_logged_in"] = True
+    request.session["analyst_username"] = who["email"]
+    request.session["analyst_name"] = who["name"]
+    request.session["analyst_role"] = role
+    request.session["analyst_clearance"] = clearance
+    request.session["auth_method"] = "firebase"
+    evidence.log_custody("ANALYST_AUTHENTICATED", {
+        "username": who["email"], "method": "firebase", "provider": who["provider"],
+        "firebase_uid": who["uid"], "role": role, "clearance": clearance,
+        "ip": _get_client_ip(request), "status": "AUTHORIZED_SESSION_OPENED",
+    })
+    next_url = str(body.get("next") or "/start/")
+    if not url_has_allowed_host_and_scheme(next_url, allowed_hosts={request.get_host()},
+                                           require_https=request.is_secure()):
+        next_url = "/start/"
+    return JsonResponse({"success": True, "next": next_url})
 
 
 def logout_view(request):
@@ -329,6 +391,10 @@ def index(request):
     conn = database.connect()
     context = _get_case_context(conn, request)
     conn.close()
+    # "Go live" opens the dashboard even before the first log line arrives; it fills in by itself.
+    live_view = request.GET.get("live") == "1"
+    context["show_dashboard"] = context["has_data"] or live_view
+    context["waiting_live"] = live_view and not context["has_data"]
     return render(request, "forensics/index.html", context)
 
 
@@ -622,11 +688,34 @@ def enrich_event_geo(e: dict) -> dict:
     return e
 
 
+TIMELINE_PAGE_MAX = 1000          # most rows one /api/events/ page may return
+
+
+def _int_param(request, name, default, low, high):
+    try:
+        value = int(request.GET.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
 @analyst_required
 def api_events(request):
-    """Filtered events API with search, facet filters and activity bucket calculation."""
+    """
+    Filtered events API with search, facet filters and activity bucket calculation.
+
+    Paging (the Timeline tab asks for a page at a time instead of every event):
+      limit   rows to return, 1..1000 (leave it out to get every match, as before)
+      offset  index of the first row within the filtered, time-ordered list
+      anchor  "end" returns the last `limit` rows (the newest events)
+    `count`, `buckets` and `severities` always describe the whole filtered set.
+    """
     conn = database.connect()
     all_events = database.all_events(conn)
+    # det: only the events of these detections (a technique or attack step clicked on the Overview)
+    det_ids = {int(x) for x in request.GET.get("det", "").split(",") if x.strip().isdigit()}
+    id_filter = {i for d in database.get_detections(conn) if d["id"] in det_ids
+                 for i in d["event_ids"]} if det_ids else set()
     conn.close()
 
     q = request.GET.get("q", "").strip().lower()
@@ -640,13 +729,18 @@ def api_events(request):
     filtered = []
     sev_counts = {"CRITICAL": 0, "HIGH": 0, "WARN": 0, "INFO": 0}
 
+    # Location fields are only needed to match a search; otherwise only the page sent back
+    # gets them (working them out for 30,000 events on every request was the slow part).
     for e in all_events:
-        enrich_event_geo(e)
+        if q:
+            enrich_event_geo(e)
         sev = e.get("severity", "INFO")
         if sev in sev_counts:
             sev_counts[sev] += 1
 
         if sev_filter and sev not in sev_filter:
+            continue
+        if det_ids and e.get("id") not in id_filter:
             continue
         if ip_filter and e.get("source_ip") != ip_filter:
             continue
@@ -690,10 +784,23 @@ def api_events(request):
         {"time": k, **v} for k, v in sorted(buckets.items(), key=lambda x: x[0])
     ]
 
+    offset, page = 0, filtered
+    if "limit" in request.GET:
+        limit = _int_param(request, "limit", 200, 1, TIMELINE_PAGE_MAX)
+        if request.GET.get("anchor") == "end":
+            offset = max(0, len(filtered) - limit)
+        else:
+            offset = _int_param(request, "offset", 0, 0, max(0, len(filtered)))
+        page = filtered[offset:offset + limit]
+    if not q:
+        for e in page:
+            enrich_event_geo(e)
+
     return JsonResponse({
         "total": len(all_events),
         "count": len(filtered),
-        "events": filtered,
+        "offset": offset,
+        "events": page,
         "buckets": sorted_buckets,
         "severities": sev_counts,
     })
@@ -729,6 +836,45 @@ def api_attack_graph(request):
     dot = attack_map.attack_graph_dot(conn, detections, GRAPH_PALETTE)
     conn.close()
     return JsonResponse({"dot": dot})
+
+
+@analyst_required
+def api_alerts(request):
+    """Alert settings (never the webhook address) and the current alerts, for browser notifications."""
+    from src import alerts
+    conn = database.connect()
+    try:
+        detections = database.get_detections(conn)
+    finally:
+        conn.close()
+    return JsonResponse({
+        "settings": alerts.settings(),
+        "alerts": [{"key": alerts.detection_key(d), "severity": d["severity"], "title": d["title"],
+                    "mitre": d.get("mitre"), "source_ip": d.get("source_ip"), "username": d.get("username"),
+                    "first_seen": d.get("first_seen")} for d in detections],
+    })
+
+
+@require_POST
+@analyst_required
+def api_alerts_test(request):
+    """Send a test message to the Slack / Discord webhook (CSRF-protected: it reaches outside)."""
+    from src import alerts
+    result = alerts.test()
+    return JsonResponse(result, status=200 if result.get("ok") else 502 if alerts.settings()["configured"] else 400)
+
+
+@analyst_required
+def api_attack_overview(request):
+    """The attack at a glance: the ATT&CK matrix and the step-by-step attack path per incident."""
+    conn = database.connect()
+    try:
+        detections = database.get_detections(conn)
+        return JsonResponse({"matrix": attack_map.attack_matrix(detections),
+                             "path": attack_map.attack_path(conn, detections),
+                             "detections": len(detections)})
+    finally:
+        conn.close()
 
 
 @analyst_required
@@ -1086,7 +1232,9 @@ def api_load_scenario(request, name):
 
 def _get_evidence_status_payload():
     checks = evidence.verify(log=False)
-    all_ok = bool(checks and all(c["status"] == "OK" for c in checks))
+    # An empty case has nothing to compare, so nothing can have been tampered with: report it as
+    # "no evidence yet", never as a failed check.
+    all_ok = all(c["status"] == "OK" for c in checks)
     status_map = {c["evidence_file"]: c["status"] for c in checks}
     actual_map = {c["evidence_file"]: c.get("actual_sha256") for c in checks}
 
@@ -1119,6 +1267,7 @@ def _get_evidence_status_payload():
 
     return {
         "all_ok": all_ok,
+        "empty": not checks,
         "total_files": len(manifest),
         "tampered_count": len(tampered_files),
         "tampered_files": tampered_files,
@@ -1295,6 +1444,68 @@ def export_report(request, fmt):
     return HttpResponse("Unknown format", status=400)
 
 
+def _ai_state(request) -> dict:
+    """Everything the Local / Cloud switch needs to draw itself."""
+    cloud_ok, cloud_msg = ai_helper.cloud_status()
+    if ai_helper.get_mode() == "local":
+        local_ai.warm_up_in_background()        # after a restart: load the model before it is needed
+    local_ok, local_msg = local_ai.ready()
+    can_control = local_ai.can_control() and _is_local(request) and bool(labctl.docker_path())
+    return {
+        "mode": ai_helper.get_mode(),
+        "cloud": {"ready": cloud_ok, "message": cloud_msg},
+        "local": {"ready": local_ok, "message": local_msg, **local_ai.status(), "warming": local_ai.warming()},
+        "can_control": can_control,
+        "job": local_ai.job(),
+    }
+
+
+@analyst_required
+def api_ai_state(request):
+    return JsonResponse(_ai_state(request))
+
+
+@csrf_exempt
+@analyst_required
+def api_ai_mode(request):
+    """Switch where the AI runs: {"mode": "local" | "cloud"}. Logged in the chain of custody."""
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    try:
+        body = json.loads(request.body or b"{}")
+    except (ValueError, TypeError):
+        body = {}
+    who = request.session.get("analyst_username") or request.user.username
+    try:
+        ai_helper.set_mode(str(body.get("mode", "")), who)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    return JsonResponse(_ai_state(request))
+
+
+@csrf_exempt
+@analyst_required
+def api_ai_local(request, action):
+    """Start or stop the local model container. This computer only, fixed commands only."""
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    if not local_ai.can_control():
+        return JsonResponse({"error": "Local AI is switched off on this server."}, status=403)
+    if not _is_local(request):
+        return JsonResponse({"error": "Local AI can only be started from this computer."}, status=403)
+    if not labctl.docker_path():
+        return JsonResponse({"error": "Docker was not found. Install and start Docker Desktop."}, status=503)
+    try:
+        local_ai.start_job(action)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=404)
+    except (RuntimeError, PermissionError) as exc:
+        return JsonResponse({"error": str(exc)}, status=409)
+    if action == "start":
+        evidence.log_custody("LOCAL_AI_STARTED", {"model": local_ai.model()})
+    return JsonResponse(_ai_state(request))
+
+
 @csrf_exempt
 @analyst_required
 def api_ai_narrative(request):
@@ -1312,6 +1523,7 @@ def api_ai_narrative(request):
             "text": text,
             "source": source,
             "model": model,
+            "verification": result.get("verification"),
         })
     except Exception as exc:
         return JsonResponse({"error": f"AI incident explanation failed: {exc}"}, status=200)
@@ -1457,15 +1669,45 @@ def _is_local(request) -> bool:
 _containers_cache = {"at": 0.0, "rows": []}
 
 
+def _attack_detections(attack: dict) -> list[dict]:
+    """Which of the running/last attack's expected rules have actually fired since it started.
+    Drives the "was it caught?" badge. A 10-minute floor absorbs container clock skew and the
+    lag before the live worker re-runs the rules."""
+    from datetime import timezone, timedelta
+    expected = attack.get("detect") or []
+    started = attack.get("started")
+    if not expected or not started:
+        return []
+    floor = datetime.fromtimestamp(started, tz=timezone.utc) - timedelta(minutes=10)
+    conn = database.connect()
+    try:
+        dets = database.get_detections(conn)
+    finally:
+        conn.close()
+    matched = {}
+    for d in dets:
+        if d["rule"] in expected and d["rule"] not in matched and d.get("last_seen"):
+            if normalize.from_iso(d["last_seen"]) >= floor:
+                matched[d["rule"]] = {"rule": d["rule"], "title": d["title"],
+                                      "mitre": d.get("mitre"), "last_seen": d["last_seen"]}
+    return [matched[r] for r in expected if r in matched]
+
+
 def _lab_state(request) -> dict:
     import time as _time
     on = labctl.enabled() and _is_local(request)
     state = {"enabled": on, "docker": bool(labctl.docker_path()) if on else False,
-             "job": labctl.job(), "attack": labctl.attack(), "containers": []}
+             "job": labctl.job(), "attack": labctl.attack(), "containers": [],
+             "attacks": labctl.catalog() if on else [], "levels": list(labctl.LEVELS)}
     if on and state["docker"]:
         if _time.time() - _containers_cache["at"] > 3 or labctl.job()["running"]:
             _containers_cache.update(at=_time.time(), rows=labctl.containers())
         state["containers"] = _containers_cache["rows"]
+        traffic_up = any(c["service"] == "normal-traffic" and c["state"] == "running" for c in state["containers"])
+        state["speed"] = labctl.speed(can_read=traffic_up and not labctl.job()["running"]) if traffic_up else None
+    state["speeds"] = list(labctl.SPEEDS) if on else []
+    if on:
+        state["attack"]["detected"] = _attack_detections(state["attack"])
     return state
 
 
@@ -1538,9 +1780,26 @@ def api_lab_control(request, action):
                                                                 "evidence copies and custody log kept"})
             labctl.start_job("down", then=fresh_case)
         elif action == "attack":
-            labctl.start_attack()
+            try:
+                body = json.loads(request.body or b"{}")
+            except (ValueError, TypeError):
+                body = {}
+            name = body.get("name", labctl.DEFAULT_ATTACK)
+            level = body.get("level", "normal")
+            # Validated here and again in labctl against the fixed whitelist; a bad name/level
+            # is a 400, never reaches docker.
+            labctl.start_attack(name, level)
+        elif action == "speed":
+            try:
+                body = json.loads(request.body or b"{}")
+            except (ValueError, TypeError):
+                body = {}
+            # Checked against labctl.SPEEDS; only that number is written, through stdin.
+            labctl.set_speed(body.get("speed"))
         else:
             return JsonResponse({"error": "unknown action"}, status=404)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
     except RuntimeError as exc:
         return JsonResponse({"error": str(exc)}, status=409)
     return JsonResponse({"success": True, "lab": _lab_state(request)})

@@ -93,7 +93,7 @@
     const btns = document.querySelectorAll("[data-lab]");
     if (!lab.enabled) {
       $("lab-buttons").style.display = "none";
-      $("attack-steps").style.display = "none";
+      $("attack-menu-wrap").style.display = "none";
       const off = $("lab-off");
       off.style.display = "block";
       off.textContent = "Lab controls are only available on the computer running ARIXA with Docker (they are off on the hosted copy). " +
@@ -109,7 +109,7 @@
     const busy = lab.job.running;
     for (const b of btns) {
       const a = b.dataset.lab;
-      b.disabled = busy || (a === "attack" && (!running.attacker || lab.attack.running)) || ((a === "stop") && !anyUp);
+      b.disabled = busy || ((a === "stop") && !anyUp);
     }
     const job = lab.job;
     let text = "";
@@ -121,11 +121,112 @@
       if (!busy && job.ok) text = text.split("\n")[0];
     }
     $("lab-job").textContent = text;
+    renderSpeed(lab, !!running["normal-traffic"], busy);
+    renderAttackMenu(lab, !!running.attacker, busy);
+  }
+
+  // ---------------------------------------------------------------- traffic speed slider
+  // normal.sh makes one web visit every 2 s (six per round) and admin SSH logins every 5 rounds;
+  // the slider divides those pauses by the chosen multiplier.
+  const speedUi = { dragging: false, pending: false, built: false };
+  const speedLabel = (v) => ({ 0.25: "\u00BC\u00D7", 0.5: "\u00BD\u00D7" }[v] || `${v}\u00D7`);
+  const every = (sec) => sec < 60 ? `${+sec.toFixed(2)} s` : `${+(sec / 60).toFixed(1)} min`;
+
+  function showSpeed(v, trafficUp) {
+    $("lab-speed-value").textContent = speedLabel(v);
+    $("lab-speed-note").textContent = trafficUp
+      ? `about one web visit every ${every(2 / v)} and admin logins every ${every(60 / v)}`
+      : "Start the lab to change the speed.";
+  }
+
+  function renderSpeed(lab, trafficUp, busy) {
+    const speeds = lab.speeds || [];
+    const row = $("speed-row");
+    if (!speeds.length) { row.hidden = true; return; }
+    row.hidden = false;
+    const range = $("lab-speed");
+    if (!speedUi.built) {
+      range.max = speeds.length - 1;
+      $("lab-speed-ticks").innerHTML = speeds.map((v) => `<span>${speedLabel(v)}</span>`).join("");
+      speedUi.built = true;
+    }
+    range.disabled = !trafficUp || busy || speedUi.pending;
+    if (!speedUi.dragging && !speedUi.pending && lab.speed != null) {
+      const i = speeds.indexOf(lab.speed);
+      if (i >= 0) range.value = i;
+    }
+    showSpeed(speeds[+range.value], trafficUp);
+  }
+
+  $("lab-speed").addEventListener("input", (ev) => {
+    speedUi.dragging = true;
+    const speeds = state.data.lab.speeds || [];
+    showSpeed(speeds[+ev.target.value], true);
+  });
+  $("lab-speed").addEventListener("change", async (ev) => {
+    const speeds = state.data.lab.speeds || [];
+    const speed = speeds[+ev.target.value];
+    speedUi.pending = true;
+    ev.target.disabled = true;
+    try {
+      const r = await fetch("/api/lab/speed/", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ speed }) });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) state.data.lab.speed = speed;
+      else $("lab-job").textContent = d.error || `Could not change the speed (HTTP ${r.status})`;
+    } finally {
+      speedUi.pending = false;
+      speedUi.dragging = false;
+      renderLab();
+    }
+  });
+
+  let attackMenuBuilt = false;
+  function renderAttackMenu(lab, attackerUp, busy) {
+    const wrap = $("attack-menu-wrap");
+    wrap.style.display = "";
+    if (!attackMenuBuilt && (lab.attacks || []).length) {
+      $("attack-level").innerHTML = (lab.levels || ["normal"]).map(
+        (l) => `<option value="${esc(l)}"${l === "normal" ? " selected" : ""}>${esc(l)}</option>`).join("");
+      $("attack-menu").innerHTML = lab.attacks.map((a) => `
+        <div class="atk" data-atk-card="${esc(a.name)}">
+          <div class="atk-head"><span class="atk-title">${esc(a.title)}</span><span class="atk-mitre">${esc(a.mitre)}</span></div>
+          <div class="atk-blurb">${esc(a.blurb)}</div>
+          <div class="atk-foot">
+            <button class="btn btn-danger btn-sm" data-attack="${esc(a.name)}">&#9889; Run on ${esc(a.target)}</button>
+            <span class="atk-status" data-atk-status></span>
+          </div>
+        </div>`).join("");
+      attackMenuBuilt = true;
+    }
     const at = lab.attack;
-    document.querySelectorAll("#attack-steps .step").forEach((el) => {
-      const n = +el.dataset.step;
-      el.classList.toggle("done", at.step > n || (at.step === n && !at.running));
-      el.classList.toggle("now", at.running && at.step === n);
+    const ready = attackerUp && !busy;
+    document.querySelectorAll("[data-attack]").forEach((b) => { b.disabled = !ready || at.running; });
+    document.querySelectorAll("[data-atk-card]").forEach((card) => {
+      const name = card.getAttribute("data-atk-card");
+      const s = card.querySelector("[data-atk-status]");
+      const isThis = at.name === name;
+      card.classList.toggle("active", isThis && (at.running || !!at.started));
+      if (isThis && at.running) {
+        s.className = "atk-status running";
+        s.textContent = `Step ${Math.min(at.step || 1, at.steps)}/${at.steps} · ${at.label || "running"}`;
+      } else if (isThis && at.started) {
+        const det = at.detected || [];
+        if (det.length) {
+          s.className = "atk-status ok";
+          s.innerHTML = "&#10004; Detected:<br>" + det.map(
+            (d) => `${esc(d.title)}${d.mitre ? ` <span class="atk-mitre">${esc(d.mitre)}</span>` : ""}`).join("<br>");
+        } else if (at.finished && Date.now() / 1000 - at.finished > 45) {
+          s.className = "atk-status miss";
+          s.textContent = "Not flagged yet — try a higher intensity.";
+        } else {
+          s.className = "atk-status pending";
+          s.textContent = "Ran — waiting for ARIXA to analyse…";
+        }
+      } else {
+        s.className = "atk-status";
+        s.textContent = "";
+      }
     });
   }
 
@@ -419,6 +520,18 @@
       const d = await r.json().catch(() => ({}));
       if (!r.ok) $("lab-job").textContent = d.error || `Failed (HTTP ${r.status})`;
       if (action === "reset") setTimeout(() => poll(true), 2000);
+      return;
+    }
+    const atk = ev.target.closest("[data-attack]");
+    if (atk) {
+      atk.disabled = true;
+      const level = ($("attack-level") && $("attack-level").value) || "normal";
+      const r = await fetch("/api/lab/attack/", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: atk.dataset.attack, level }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) $("lab-job").textContent = d.error || `Failed (HTTP ${r.status})`;
+      else poll();
       return;
     }
     if (ev.target.id === "clock-apply") {

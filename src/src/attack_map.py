@@ -8,6 +8,7 @@ attack_map.py - turns detections into two pictures:
 Both only read existing detections; nothing new is detected here.
 """
 import ipaddress
+import json
 import re
 from pathlib import PurePosixPath
 
@@ -242,3 +243,187 @@ def _to_dot(g: "_Graph", palette: dict) -> str:
                      f'color="{colour}", penwidth={width}];')
     lines.append("}")
     return "\n".join(lines) if g.nodes else ""
+
+
+# ---------------------------------------------------------------------------
+# ATT&CK matrix and attack path (the dashboard's "attack at a glance" views)
+# ---------------------------------------------------------------------------
+# Official ATT&CK names of every technique ARIXA's rules can report.
+TECHNIQUE_NAMES = {
+    "T1595": "Active Scanning", "T1078": "Valid Accounts",
+    "T1190": "Exploit Public-Facing Application", "T1505.003": "Web Shell",
+    "T1136.001": "Create Account: Local Account", "T1098.004": "SSH Authorized Keys",
+    "T1053.003": "Scheduled Task/Job: Cron", "T1548": "Abuse Elevation Control Mechanism",
+    "T1548.001": "Setuid and Setgid", "T1110": "Brute Force",
+    "T1003.008": "/etc/passwd and /etc/shadow", "T1021.004": "Remote Services: SSH",
+    "T1005": "Data from Local System", "T1098": "Account Manipulation",
+    "T1053.005": "Scheduled Task", "T1059.001": "PowerShell", "T1003.001": "LSASS Memory",
+    "T1003.002": "Security Account Manager", "T1070.001": "Clear Windows Event Logs",
+    "T1490": "Inhibit System Recovery",
+}
+
+
+def _ids(detection) -> list:
+    ids = detection["event_ids"]
+    return json.loads(ids) if isinstance(ids, str) else list(ids)
+
+
+def attack_matrix(detections: list) -> list[dict]:
+    """
+    One column per tactic, in ATT&CK order. Each column lists every technique ARIXA checks for
+    under that tactic; the ones that fired carry their detections, event ids and worst severity.
+    A technique checked under two tactics (a web shell both persists and executes) shows in both.
+    """
+    columns = []
+    for tactic_id, name, meaning in TACTICS:
+        techniques = []
+        for tech in sorted(t for t, tactics in TECHNIQUE_TACTICS.items() if name in tactics):
+            hits = [d for d in detections if d["mitre"] == tech]
+            event_ids = sorted({i for d in hits for i in _ids(d)})
+            techniques.append({
+                "id": tech, "name": TECHNIQUE_NAMES.get(tech, tech), "fired": bool(hits),
+                "detections": len(hits), "detection_ids": [d["id"] for d in hits if d.get("id")],
+                "events": len(event_ids),
+                "titles": sorted({d["title"] for d in hits}),
+                "severity": max((d["severity"] for d in hits), key=SEVERITY_RANK.get, default=None),
+                "first_seen": min((d["first_seen"] for d in hits if d["first_seen"]), default=None),
+            })
+        techniques.sort(key=lambda t: (not t["fired"], t["first_seen"] or "", t["id"]))
+        columns.append({"id": tactic_id, "name": name, "meaning": meaning,
+                        "fired": sum(t["fired"] for t in techniques), "techniques": techniques})
+    return columns
+
+
+def _action(rule: str, d: dict, events: list, details: dict) -> str:
+    """What the attacker did, in a few words."""
+    n = len(events)
+    if rule == "R1-brute-force":
+        return f"SSH brute force ({n} tries)" if events and events[0]["log_format"] != parsers.WINEVT \
+            else f"password guessing ({n} tries)"
+    if rule == "R9-distributed-brute-force":
+        return f"distributed password guessing ({len({e['source_ip'] for e in events})} IPs)"
+    if rule == "R2-successful-brute-force":
+        return "guessed the password and logged in"
+    if rule == "R3-web-scan":
+        return f"scanned the web server ({n} requests)"
+    if rule == "R4-scan-then-exploit":
+        return "scan, then a hit on a vulnerable page"
+    if rule == "R5-webshell":
+        return f"used a web shell {details.get('path', '').split('?')[0]}".strip()
+    if rule.startswith("R5-"):
+        return R5_LABELS.get(rule, d["title"])
+    if rule == "R6-lateral-movement":
+        return "moved from the web shell to another host"
+    if rule == "R7-privilege-escalation":
+        return "became root with sudo"
+    if rule.startswith("R8-"):
+        return SHORT_LABELS.get(d["mitre"], d["title"])
+    return d["title"]
+
+
+def attack_path(conn, detections: list) -> dict:
+    """
+    The attack as an ordered list of steps: who (attacker IP), where (host), as whom (account) and
+    what they did, plus the chain of distinct entities it passes through, for example
+    203.0.113.50 -> web01 -> web shell -> 10.0.0.5 -> bastion -> deploy -> root.
+    """
+    hosts = parsers.analyst_hosts(database.get_source_notes(conn))
+    steps = []
+    for d in sorted(detections, key=lambda d: (d["first_seen"] or "", d.get("id") or 0)):
+        events = database.get_events_by_ids(conn, _ids(d))
+        if not events:
+            continue
+        for e in events:
+            e["details"] = parsers.details_from_raw(e["log_format"], e["raw_log"])
+        rule = d["rule"]
+        # Lateral movement: the step happens on the host the attacker reached, as the account used.
+        key_event = events[-1] if rule == "R6-lateral-movement" else events[0]
+        host = _host(key_event, key_event["details"], hosts).replace("\n", " ")
+        user = key_event.get("username") or d.get("username") or ""
+        ip = d.get("source_ip") or key_event.get("source_ip") or ""
+        if rule == "R6-lateral-movement":
+            ip = key_event.get("source_ip") or ip
+        if rule == "R9-distributed-brute-force":
+            ip = f"{len({e['source_ip'] for e in events})} IPs"
+        target = None
+        if rule == "R7-privilege-escalation" or rule.startswith("R8-"):
+            for e in events:
+                m = re.search(r" as (\S+?):", e.get("event_summary") or "")
+                if m:
+                    target = m.group(1)
+                    break
+        tactics = TECHNIQUE_TACTICS.get(d["mitre"], [])
+        steps.append({
+            "detection_id": d.get("id"), "rule": rule, "time": d["first_seen"], "last": d["last_seen"],
+            "severity": d["severity"], "mitre": d["mitre"],
+            "technique": TECHNIQUE_NAMES.get(d["mitre"], d["mitre"] or ""),
+            "tactic": tactics[0] if tactics else "", "title": d["title"],
+            "action": _action(rule, d, events, key_event["details"]),
+            "ip": ip, "internal_ip": bool(ip) and _is_internal(ip), "host": host,
+            "user": "" if rule.startswith(("R3-", "R4-", "R5-")) else user,   # web requests have no account
+            "run_as": target, "events": len(events),
+            "_hosts": [_host(e, e["details"], hosts).replace("\n", " ") for e in events[:1]]
+            if rule == "R6-lateral-movement" else [],
+        })
+
+    for s in steps:
+        if s["rule"] == "R7-privilege-escalation" and s["run_as"]:
+            s["action"] = f"became {s['run_as']} with sudo"
+
+    # Split the steps into separate incidents: steps belong together when they share an outside
+    # attacker IP or a host (lateral movement joins the host it left and the host it reached).
+    parent = list(range(len(steps)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner = {}
+    for i, s in enumerate(steps):
+        keys = {("host", s["host"])} | set(("host", h) for h in s.pop("_hosts", []))
+        if s["ip"] and not s["internal_ip"] and not s["ip"].endswith(" IPs"):
+            keys.add(("ip", s["ip"]))
+        for k in keys:
+            if k in owner:
+                parent[root(i)] = root(owner[k])
+            else:
+                owner[k] = i
+
+    groups = {}
+    for i in range(len(steps)):
+        groups.setdefault(root(i), []).append(i)
+    incidents = []
+    for members in sorted(groups.values(), key=lambda m: steps[m[0]]["time"] or ""):
+        incidents.append({"steps": members, "chain": _chain([steps[i] for i in members], members),
+                          "start": steps[members[0]]["time"], "end": max(steps[i]["last"] or "" for i in members),
+                          "severity": max((steps[i]["severity"] for i in members), key=SEVERITY_RANK.get)})
+    return {"steps": steps, "incidents": incidents}
+
+
+def _chain(steps: list, numbers: list) -> list:
+    """The distinct places and identities a set of steps passes through, in first-reached order."""
+    chain, seen = [], set()
+
+    def add(kind, label, step_no):
+        if not label or (kind, label) in seen:
+            return
+        seen.add((kind, label))
+        chain.append({"kind": kind, "label": label, "step": step_no})
+
+    for n, s in zip(numbers, steps):
+        if s["ip"]:
+            add("internal" if s["internal_ip"] else "attacker", s["ip"], n)
+        add("host", s["host"], n)
+        if s["rule"] == "R5-webshell":
+            add("shell", "web shell", n)
+        if s["rule"] in ("R2-successful-brute-force", "R6-lateral-movement", "R7-privilege-escalation") \
+                or s["rule"].startswith("R8-"):
+            add("account", s["user"], n)
+        if s["run_as"]:
+            add("privileged" if s["run_as"] in ("root", "postgres", "administrator") else "account",
+                s["run_as"], n)
+        if s["rule"].startswith("R8-") or s["mitre"] in ("T1005", "T1490"):
+            add("impact", s["action"], n)
+    return chain

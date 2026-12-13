@@ -2,6 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
+  <meta name="csrf-token" content="{{ csrf_token }}">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ARIXA Forensic Timeline | Incident Console</title>
   {% load static %}
@@ -14,7 +15,7 @@
 </head>
 <body>
 
-{% if not has_data %}
+{% if not show_dashboard %}
 <!-- =========================================================================
      HERO STARTING / UPLOAD PAGE (Clean, Centered, Before Upload or After Wiping)
      ========================================================================= -->
@@ -251,6 +252,17 @@
        ========================================================================= -->
   <main class="main-content">
 
+    {% if waiting_live %}
+    <div class="live-waiting" id="live-waiting" role="status">
+      <span class="live-waiting-dot" aria-hidden="true"></span>
+      <div>
+        <strong>Live mode &middot; waiting for the first logs</strong>
+        <span>Nothing has streamed into this case yet. Start the Docker lab or connect a server, and this dashboard fills in by itself.</span>
+      </div>
+      <a href="/live/" class="btn btn-primary btn-sm">Open Live Lab</a>
+    </div>
+    {% endif %}
+
     <!-- Topbar -->
     <header class="topbar">
       <div class="brand">
@@ -271,10 +283,12 @@
         </div>
 
         <span id="chip-evidence-slot" style="display:contents">
-        {% if all_ok %}
+        {% if not checks %}
+          <span class="chip" id="chip-evidence" title="No evidence files in this case yet">&#9675; No evidence yet</span>
+        {% elif all_ok %}
           <span class="chip ok" id="chip-evidence" title="Chain of Custody verified: all evidence files match original SHA-256 hashes">&#10004; {{ checks|length }} evidence files intact</span>
         {% else %}
-          <span class="chip bad" id="chip-evidence" title="Forensic Integrity Alert: An evidence file on disk was modified or tampered with!">&#9888; TAMPER DETECTED</span>
+          <span class="chip bad" id="chip-evidence" title="Forensic Integrity Alert: An evidence file on disk was modified or tampered with!">&#9888; TAMPER DETECTED ({{ tampered_count }})</span>
         {% endif %}
         </span>
 
@@ -286,6 +300,23 @@
         </span>
 
         <span class="chip filter" id="chip-filters" style="display:none;cursor:pointer" onclick="clearAllTimelineFilters()" title="Click to clear all active filters and return to full timeline">0 filters</span>
+
+        <span class="alerts-wrap">
+          <button type="button" class="chip" id="chip-alerts" aria-haspopup="true" aria-expanded="false"
+                  title="Live alerts: browser notifications and Slack / Discord">&#128276; Alerts</button>
+          <div class="alerts-pop" id="alerts-pop" hidden>
+            <div class="alerts-pop-title">Live alerts</div>
+            <div class="alerts-row">
+              <div><b>Browser notification</b><div class="alerts-sub" id="alerts-browser-state">Off</div></div>
+              <button type="button" class="btn btn-secondary" id="btn-alerts-browser">Turn on</button>
+            </div>
+            <div class="alerts-row">
+              <div><b>Slack / Discord</b><div class="alerts-sub" id="alerts-hook-state">Checking&hellip;</div></div>
+              <button type="button" class="btn btn-secondary" id="btn-alerts-test">Send test</button>
+            </div>
+            <div class="alerts-foot">New alerts at or above the level shown are sent once each while live logs stream in. The webhook is set in <code>src/.env</code>.</div>
+          </div>
+        </span>
 
         {% if ai_enabled %}
           <span class="chip ai">&#10022; AI: active</span>
@@ -325,7 +356,7 @@
       <div class="kpi" style="--k:#10B981" id="kpi-evidence-card">
         <div class="label">Evidence Files</div>
         <div class="value" id="kpi-evidence-val">{{ checks|length }}</div>
-        <div class="sub" id="kpi-evidence-sub">{% if all_ok %}SHA-256 verified{% else %}<span style="color:#EF4444;font-weight:700">&#9888; TAMPER DETECTED</span>{% endif %}</div>
+        <div class="sub" id="kpi-evidence-sub">{% if not checks %}None collected yet{% elif all_ok %}SHA-256 verified{% else %}<span style="color:#EF4444;font-weight:700">&#9888; {{ tampered_count }} TAMPERED</span>{% endif %}</div>
       </div>
     </section>
 
@@ -392,6 +423,19 @@
           <span><b style="color:#EC4899">&#9632;</b> 👑 Admin / Sudo</span>
         </div>
       </div>
+
+      <!-- The attack at a glance: ATT&CK matrix + step-by-step attack path (filled by app.js) -->
+      <div class="atk-head">
+        <div class="section" style="margin:0">MITRE ATT&amp;CK Matrix</div>
+        <div class="atk-note">Every technique ARIXA checks, by tactic &middot; lit = it fired &middot; click one to see its events</div>
+      </div>
+      <div class="card atk-matrix-card"><div id="attack-matrix" class="atk-matrix"><div class="atk-empty">Loading&hellip;</div></div></div>
+
+      <div class="atk-head">
+        <div class="section" style="margin:0">Attack Path</div>
+        <div class="atk-note">Attacker &rarr; host &rarr; account &rarr; what they did, one row per incident &middot; click a step to see its events</div>
+      </div>
+      <div id="attack-path" class="atk-path"><div class="atk-empty">Loading&hellip;</div></div>
 
       <!-- Attack Chain Detections Table (Zero Horizontal Crawl) -->
       <div class="section" style="margin-top:20px">Attack Chain &middot; Chronological Detections</div>
@@ -663,7 +707,11 @@
 
       <!-- Live Integrity Alert Banner -->
       <div id="evidence-integrity-banner" style="margin-top:14px">
-        {% if all_ok %}
+        {% if not checks %}
+          <div class="note" style="padding:12px 16px;border-radius:8px">
+            No evidence files in this case yet. Add logs (or start the live lab) and every file is hashed and copied here as it arrives.
+          </div>
+        {% elif all_ok %}
           <div class="note" style="border-left-color:var(--ok-fg);background:rgba(16,185,129,0.08);color:var(--text);padding:12px 16px;border-radius:8px">
             <span style="color:var(--ok-fg);font-weight:700">&#10004; Cryptographic Verification: 100% Intact</span> &mdash; All {{ checks|length }} evidence files match their original SHA-256 manifest. Chain of Custody is tamper-free.
           </div>
@@ -993,12 +1041,10 @@
       <div class="ai-minimal-hero">
         <div class="ai-hero-header">
           <div class="ai-hero-title">
-            <span>Gemini AI Copilot</span>
+            <span>AI Copilot</span>
             <span class="ai-hero-tag">Guarded &middot; Read-Only</span>
           </div>
-          <div class="ai-hero-meta">
-            Model: gemini-flash
-          </div>
+          <div class="ai-hero-meta" id="ai-hero-model">{{ ai_msg }}</div>
         </div>
         <div class="ai-hero-desc">
           Synthesizes forensic timeline evidence into an incident summary and translates natural-language queries into safe SQLite filters. All IP addresses and usernames are redacted locally before query.
@@ -1011,12 +1057,38 @@
         </div>
       </div>
 
-      {% if not ai_enabled %}
-        <div class="note">
-          {{ ai_msg }}. To enable AI assistance, create a <code>.env</code> file with <code>GEMINI_API_KEY=your_key</code>.
+      <div class="card ai-where" id="ai-where">
+        <div class="ai-where-head">
+          <div>
+            <div class="section" style="margin:0">Where the AI runs</div>
+            <div class="ai-where-sub" id="ai-where-sub">
+              {% if ai_state.mode == "local" %}On this computer. No log text leaves the machine.{% else %}Google Gemini in the cloud. Redacted events are sent to Google.{% endif %}
+            </div>
+          </div>
+          <div class="ai-switch" role="radiogroup" aria-label="Where the AI runs">
+            <button type="button" class="ai-switch-btn{% if ai_state.mode == 'local' %} on{% endif %}" data-mode="local" role="radio" aria-checked="{% if ai_state.mode == 'local' %}true{% else %}false{% endif %}">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+              Local
+            </button>
+            <button type="button" class="ai-switch-btn{% if ai_state.mode == 'cloud' %} on{% endif %}" data-mode="cloud" role="radio" aria-checked="{% if ai_state.mode == 'cloud' %}true{% else %}false{% endif %}">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19a4.5 4.5 0 0 0 .5-8.97A6 6 0 0 0 6.3 9.5 4.75 4.75 0 0 0 6.5 19z"/></svg>
+              Cloud
+            </button>
+          </div>
         </div>
-      {% else %}
-        <div class="card">
+        <div class="ai-where-status">
+          <span class="ai-dot{% if ai_enabled %} ok{% endif %}" id="ai-status-dot"></span>
+          <span id="ai-status-text">{{ ai_msg }}</span>
+          <span class="ai-where-actions" id="ai-local-actions"{% if ai_state.mode != "local" or not ai_state.can_control %} hidden{% endif %}>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-ai-local-start">Start local AI</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-local-stop">Stop</button>
+          </span>
+        </div>
+        <pre class="ai-job-log" id="ai-job-log" hidden></pre>
+        <div class="ai-where-hint" id="ai-where-hint"></div>
+      </div>
+
+        <div class="card" style="margin-top:16px">
           <div class="section">1. Explain the Incident in Plain English</div>
           <button id="btn-ai-narrative" class="btn btn-primary">
             &#10024; Generate Incident Story
@@ -1032,9 +1104,16 @@
                     <span><span class="hl-event">#ID</span> Clickable</span>
                   </div>
                 </div>
+                {% with v=ai_summary.verification %}{% if v %}
+                <div class="ai-verify" title="Every event number the AI cited was checked against this case before the story was shown. This checks the citations, not every sentence.">
+                  <span class="ai-verify-ok">&#10003; {{ v.verified }}/{{ v.cited }} cited events verified</span>
+                  <span>mentions {{ v.alerts_cited }} of {{ v.alerts }} alerts</span>
+                  <span>read {{ v.events_sent }} of {{ v.events_flagged }} flagged events</span>
+                </div>
+                {% endif %}{% endwith %}
                 <div class="ai-story-box ai-narrative-raw">{{ ai_summary.narrative }}</div>
                 <div class="ailabel" style="margin-top:14px;border-top:1px solid var(--border);padding-top:8px">
-                  &#9888;&#65039; AI-generated &middot; analyst verification required. (Model: {{ ai_summary.model|default:"Gemini" }})
+                  &#9888;&#65039; AI-generated &middot; analyst verification required. (Model: {{ ai_summary.model|default:"AI" }})
                 </div>
               </div>
             {% endif %}
@@ -1049,7 +1128,6 @@
           </div>
           <div id="ai-ask-result" style="margin-top:12px"></div>
         </div>
-      {% endif %}
     </div>
 
     <!-- Footer -->
@@ -1234,6 +1312,15 @@
 </div>
 
 <script>window.ARIXA_ASSET_V = "{{ asset_v }}";</script>
+<!-- Timeline: jump to the newest / oldest event (shown only on the Timeline tab) -->
+<div id="tl-jump" class="tl-jump" hidden>
+  <button type="button" class="tl-jump-btn" id="tl-jump-top" title="Back to top" aria-label="Back to top">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+  <button type="button" class="tl-jump-btn" id="tl-jump-bottom" title="Go to the bottom" aria-label="Go to the bottom">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+</div>
 <script src="{% static 'js/app.js' %}?v={{ asset_v }}"></script>
 </body>
 </html>

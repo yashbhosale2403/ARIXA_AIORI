@@ -7,7 +7,7 @@ A small attack lab on private Docker networks on your own computer. Its servers 
 | web01 | nginx web server, outside 203.0.113.10 | Europe/London | correct |
 | bastion | SSH jump host | Asia/Kolkata | correct |
 | db01 | database server | America/New_York | **3 minutes slow** |
-| attacker | runs `tools/attack.sh` | outside 203.0.113.66 | |
+| attacker | runs the attacks in `tools/attacks/` | outside 203.0.113.66 | |
 | normal-traffic | office host 10.20.0.20: admin logins and browsing | | |
 
 Every server runs `agent/arixa_agent.py`. The agent sends each new complete line, together with the server's time zone, to `POST /api/live/ingest/`. The request carries a bearer token. ARIXA:

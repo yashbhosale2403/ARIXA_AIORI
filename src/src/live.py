@@ -293,7 +293,12 @@ def process_once(conn) -> int:
 
 def _loop():
     from src import pipeline
+    from src import alerts
     conn = database.connect()
+    try:
+        alerts.baseline(conn)                  # alerts already in the case were seen before live mode
+    except Exception as exc:                   # noqa: BLE001 - never stop the worker over alerts
+        _status["error"] = f"alerts: {type(exc).__name__}: {exc}"
     pending, last = False, 0.0
     while _status["running"]:
         try:
@@ -302,6 +307,7 @@ def _loop():
             pending = pending or n > 0
             if pending and time.time() - last >= DETECT_EVERY_SECONDS:
                 detect.run_detections(conn)
+                alerts.notify_new(conn)        # Slack / Discord / webhook, sent in the background
                 pipeline.write_gaps_file(conn)
                 if config.AI_SUMMARY_PATH.exists():
                     config.AI_SUMMARY_PATH.unlink()  # the timeline changed: an old AI narrative is stale

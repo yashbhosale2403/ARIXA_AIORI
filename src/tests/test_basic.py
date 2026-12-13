@@ -108,6 +108,7 @@ def test_ai_narrative_with_unknown_id_is_rejected(monkeypatch):
     database.replace_source(conn, "t/auth.log", [parsers.parse_line(line, "t/auth.log", KOLKATA, set())[0]], [], [])
     database.save_detections(conn, [{"rule": "x", "severity": "HIGH", "title": "t", "description": "d",
                                      "event_ids": [1]}])
+    monkeypatch.setattr(ai_helper, "get_mode", lambda: "cloud")
     monkeypatch.setattr(ai_helper, "status", lambda: (True, "mock"))
     # A hallucinated ID hidden inside a grouped citation must still be caught.
     monkeypatch.setattr(ai_helper, "_ask_gemini",
@@ -182,6 +183,44 @@ def test_sensitive_sudo_commands_and_kill_chain():
         "privileged": "#000", "border": "#000", "text": "#000",
         "sev": {s: "#000" for s in database.SEVERITIES}})
     assert '"acct:h1:bob" -> "acct:h1:root"' in dot
+
+
+def test_attack_matrix_and_path_tell_the_whole_story():
+    """Scenario 3: web shell on web01 -> pivot -> SSH to db01 -> sudo to postgres -> database dump."""
+    from src import attack_map, pipeline
+    pipeline.ingest([config.SAMPLE_LOGS_DIR / "scenario3_multi_timezone"], verbose=False)
+    conn = database.connect()
+    dets = database.get_detections(conn)
+    matrix = attack_map.attack_matrix(dets)
+    assert [c["name"] for c in matrix] == [t[1] for t in attack_map.TACTICS]
+    lit = {t["id"] for c in matrix for t in c["techniques"] if t["fired"]}
+    assert {"T1505.003", "T1021.004", "T1005"} <= lit
+    shell = next(t for c in matrix for t in c["techniques"] if t["id"] == "T1505.003")
+    assert shell["name"] == "Web Shell" and shell["events"] > 0 and shell["detection_ids"]
+    # every technique a rule can report has a name and sits under a tactic shown in the grid
+    assert set(attack_map.TECHNIQUE_TACTICS) <= set(attack_map.TECHNIQUE_NAMES)
+
+    path = attack_map.attack_path(conn, dets)
+    assert len(path["incidents"]) == 1                     # one attacker, one connected incident
+    chain = [(n["kind"], n["label"]) for n in path["incidents"][0]["chain"]]
+    kinds = [k for k, _ in chain]
+    assert kinds.index("attacker") < kinds.index("shell") < kinds.index("internal") < kinds.index("impact")
+    assert ("host", "db01") in chain and ("privileged", "postgres") in chain
+    times = [s["time"] for s in path["steps"]]
+    assert times == sorted(times)
+    conn.close()
+
+
+def test_one_login_is_checked_for_sudo_only_once():
+    """A login that is both a guessed password and a lateral move must not make two R7 alerts."""
+    conn = database.connect(":memory:")
+    lines = ["Oct  9 02:35:02 h1 sshd[1]: Accepted password for bob from 10.0.0.5 port 4242 ssh2",
+             "Oct  9 02:36:02 h1 sudo:   bob : TTY=pts/1 ; PWD=/home/bob ; USER=root ; COMMAND=/usr/bin/id"]
+    events = [parsers.parse_line(l, "t/auth.log", KOLKATA, set())[0] for l in lines]
+    database.replace_source(conn, "t/auth.log", events, [], [])
+    loaded = detect._load(conn)
+    login = next(e for e in loaded if e.get("kind") != "sudo")
+    assert len(detect.rule_privilege_escalation(loaded, [login, login])) == 1
 
 
 def test_validation_scorecard_and_clock_proof():
@@ -365,3 +404,19 @@ def test_rotated_and_gzipped_logs_are_read(tmp_path):
     (case / "cut.log.gz").write_bytes(data[: len(data) // 2])
     events, gaps, _ = parsers.parse_file(case / "cut.log.gz", "bastion01/cut.log.gz", UTC)
     assert gaps and "damaged or cut off" in gaps[-1]["reason"]
+
+
+def test_scorecard_for_the_server_never_moves_this_process_paths(monkeypatch):
+    """The dashboard's scorecard runs in its own process; the server's case paths must not flip
+    to throwaway folders (a live batch or clock-check Apply at that moment went to the wrong case)."""
+    from src import validate
+    seen = []
+    monkeypatch.setattr(validate, "_point_config_at", lambda folder: seen.append(folder))
+    before = {name: getattr(config, name) for name in validate.PATH_SETTINGS}
+    validate._scorecard.update(key=None, value=None)
+    first = validate.run_isolated()
+    assert first["scenarios"] and all(s["passed"] for s in first["scenarios"])
+    assert seen == []                                      # never switched paths in this process
+    assert {name: getattr(config, name) for name in validate.PATH_SETTINGS} == before
+    monkeypatch.setattr(validate.subprocess, "run", lambda *a, **k: pytest.fail("not cached"))
+    assert validate.run_isolated() is first                # unchanged code and samples: cached

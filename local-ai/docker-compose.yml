@@ -1,0 +1,22 @@
+# ARIXA local AI: an Ollama model server on this computer, so AI features never send logs to the cloud.
+# Start it from the dashboard's AI tab (Local mode), or by hand:
+#   docker compose -p arixa-ai -f local-ai/docker-compose.yml -f local-ai/docker-compose.gpu.yml up -d
+#   docker exec arixa-ollama ollama pull qwen2.5:7b
+# Leave out the .gpu.yml file on a computer without an NVIDIA GPU (it then runs on the CPU, slower).
+name: arixa-ai
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: arixa-ollama
+    ports:
+      - "127.0.0.1:11434:11434"     # reachable from this computer only, never from the network
+    volumes:
+      - ollama-models:/root/.ollama # downloaded models survive stop / start
+    environment:
+      OLLAMA_KEEP_ALIVE: "24h"      # keep the model loaded, so answers do not wait for a reload
+      OLLAMA_NUM_PARALLEL: "1"
+    restart: unless-stopped
+
+volumes:
+  ollama-models:

@@ -44,6 +44,10 @@ services:
     build: { context: ., dockerfile: tools/Dockerfile }
     image: arixa-lab-tools
     hostname: attacker
+    # NET_ADMIN lets each exercise add a throwaway source address (203.0.113.100-199) so runs
+    # come from varied IPs and the password-spray exercise can look like a botnet. Scoped to this
+    # container on its private network; it cannot touch the host or any real interface.
+    cap_add: ["NET_ADMIN"]
     networks:
       outside: { ipv4_address: 203.0.113.66 }
 

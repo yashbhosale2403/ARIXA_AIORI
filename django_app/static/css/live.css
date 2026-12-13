@@ -34,13 +34,27 @@
 .srv .last { font-family: Consolas, monospace; font-size: 0.68rem; color: var(--faint); margin-top: 4px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.attack-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.attack-steps .step { border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 0.78rem; color: var(--muted); }
-.attack-steps .step b { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
-  background: var(--surface2); border: 1px solid var(--border); font-size: 0.68rem; margin-right: 4px; }
-.attack-steps .step.now { border-color: var(--s-high); color: var(--text); }
-.attack-steps .step.done { border-color: var(--bad-bd); color: var(--text); }
-.attack-steps .step.done b { background: var(--bad-bg); border-color: var(--bad-bd); }
+.attack-menu-wrap { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+.attack-menu-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.attack-menu-head h3 { margin: 0; font-size: 0.98rem; }
+.attack-level { font-size: 0.76rem; color: var(--muted); display: flex; align-items: center; gap: 6px; text-transform: capitalize; }
+.attack-level select { text-transform: capitalize; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); font-size: 0.78rem; }
+.attack-menu { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; margin-top: 10px; }
+.atk { border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; display: flex; flex-direction: column; gap: 6px;
+  background: var(--surface2); transition: border-color 0.15s; }
+.atk.active { border-color: var(--s-high); }
+.atk-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.atk-title { font-weight: 600; font-size: 0.9rem; }
+.atk-mitre { font-size: 0.68rem; color: var(--muted); font-family: ui-monospace, monospace; white-space: nowrap; }
+.atk-blurb { font-size: 0.78rem; color: var(--muted); line-height: 1.45; flex: 1; }
+.atk-foot { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.btn-sm { padding: 5px 10px; font-size: 0.8rem; align-self: flex-start; }
+.atk-status { font-size: 0.75rem; color: var(--muted); line-height: 1.4; }
+.atk-status.running { color: var(--s-high); font-weight: 600; }
+.atk-status.pending { color: var(--muted); font-style: italic; }
+.atk-status.ok { color: var(--ok-fg); font-weight: 600; }
+.atk-status.miss { color: var(--s-warn); }
 
 .clock-banner { border-left: 4px solid var(--s-warn); display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 .clock-banner.ok { border-left-color: var(--ok-fg); }
@@ -117,3 +131,17 @@
 .lane-tip .raw { font-family: Consolas, monospace; color: var(--muted); word-break: break-all; margin-top: 4px; }
 .agent-cmd { font-family: Consolas, monospace; font-size: 0.74rem; background: var(--surface2); border: 1px solid var(--border);
   border-radius: 8px; padding: 10px; white-space: pre-wrap; word-break: break-all; margin-top: 10px; }
+
+/* Log speed slider (Lab card) */
+.speed-row { margin: 4px 0 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface2); }
+.speed-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.speed-head label { font-size: 0.86rem; font-weight: 700; }
+.speed-value { font-family: 'JetBrains Mono', Consolas, monospace; font-size: 0.86rem; font-weight: 700; color: var(--accent);
+  background: var(--ai-bg); border: 1px solid var(--ai-bd); border-radius: 6px; padding: 1px 8px; }
+.speed-note { font-size: 0.78rem; color: var(--muted); }
+.speed-track { max-width: 560px; }
+.speed-track input[type=range] { width: 100%; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.speed-track input[type=range]:disabled { opacity: 0.45; cursor: not-allowed; }
+.speed-ticks { display: flex; justify-content: space-between; margin-top: 3px; padding: 0 2px;
+  font-family: 'JetBrains Mono', Consolas, monospace; font-size: 0.68rem; color: var(--faint); }
+.speed-ticks span { width: 0; display: flex; justify-content: center; white-space: nowrap; }

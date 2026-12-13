@@ -113,7 +113,7 @@ MANUAL_BASELINE_MINUTES = sum(MANUAL_BASELINE_MINUTES_PER_SCENARIO.values())   #
 # ---------------------------------------------------------------------------
 # Optional AI helper (Gemini). The tool works fully without it.
 # ---------------------------------------------------------------------------
-AI_MODEL = "gemini-flash-latest"          # alias, so it does not go stale
+AI_MODEL = "gemini-3.5-flash"             # "-latest" aliases are not offered to every key type
 AI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 AI_MAX_EVENTS = 60                        # cap how many flagged events we send
 AI_TIMEOUT_SECONDS = 20                  # give up on a slow model and try the fallback

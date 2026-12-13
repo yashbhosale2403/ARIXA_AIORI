@@ -38,19 +38,36 @@
       </div>
       <div class="live-buttons" id="lab-buttons">
         <button class="btn btn-primary" data-lab="start">&#9654; Start lab</button>
-        <button class="btn btn-danger" data-lab="attack" id="btn-attack">&#9889; Launch attack</button>
         <button class="btn btn-secondary" data-lab="stop">&#9632; Stop</button>
         <button class="btn btn-secondary" data-lab="reset" title="Stop the lab and clear the timeline. Evidence copies and the custody log are kept.">&#8635; Reset</button>
       </div>
     </div>
     <div id="lab-off" class="live-note" style="display:none"></div>
     <div id="lab-job" class="live-job"></div>
+    <div class="speed-row" id="speed-row" hidden>
+      <div class="speed-head">
+        <label for="lab-speed">Log speed</label>
+        <span class="speed-value" id="lab-speed-value">1&times;</span>
+        <span class="speed-note" id="lab-speed-note"></span>
+      </div>
+      <div class="speed-track">
+        <input type="range" id="lab-speed" min="0" max="6" step="1" value="2"
+               aria-label="Speed of the lab's normal log traffic" aria-describedby="lab-speed-note">
+        <div class="speed-ticks" id="lab-speed-ticks" aria-hidden="true"></div>
+      </div>
+    </div>
     <div class="live-servers" id="servers"></div>
-    <div class="attack-steps" id="attack-steps" aria-label="Attack progress">
-      <div class="step" data-step="1"><b>1</b> Scan web01</div>
-      <div class="step" data-step="2"><b>2</b> Exploit + web shell</div>
-      <div class="step" data-step="3"><b>3</b> SSH guessing on bastion</div>
-      <div class="step" data-step="4"><b>4</b> Pivot to db01, dump data</div>
+
+    <div class="attack-menu-wrap" id="attack-menu-wrap" style="display:none">
+      <div class="attack-menu-head">
+        <h3>Run an attack</h3>
+        <label class="attack-level">Intensity
+          <select id="attack-level" aria-label="Attack intensity"></select>
+        </label>
+      </div>
+      <p class="live-note">Each attack targets only the lab's own containers and runs a little differently every time.
+        Click one, watch it land on the timeline, and see which rule ARIXA fires.</p>
+      <div class="attack-menu" id="attack-menu" aria-label="Attack menu"></div>
     </div>
   </section>
 

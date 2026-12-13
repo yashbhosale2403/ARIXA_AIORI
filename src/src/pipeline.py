@@ -7,6 +7,7 @@ This is the order NIST SP 800-86 describes: Collection -> Examination -> Analysi
 """
 import json
 import os
+import re
 import shutil
 import stat
 import time
@@ -151,16 +152,24 @@ def _reparse_live(source: str, s: dict, skew_seconds: int, reason: str) -> dict:
 
 def reset_outputs() -> None:
     """Start a fresh timeline (evidence/ and the custody log are kept on purpose)."""
-    # Empty the tables rather than deleting the file: on Windows the file cannot be
-    # deleted while the dashboard has it open.
-    conn = database.connect()
-    database.clear_all(conn)
-    conn.close()
-    for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH, config.SOURCE_SETTINGS_PATH):
-        if path.exists():
-            path.unlink()
     from src import live
-    live.reset()
+    # Hold the live worker's lock for the whole wipe: it holds the same lock while it ingests a
+    # batch, so a batch can no longer land half-way through and survive the reset.
+    with live.LOCK:
+        live.reset()                                      # drop queued batches first
+        # Empty the tables rather than deleting the file: on Windows the file cannot be
+        # deleted while the dashboard has it open.
+        conn = database.connect()
+        database.clear_all(conn)
+        conn.close()
+        for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH, config.SOURCE_SETTINGS_PATH,
+                     config.OUTPUT_DIR / "alerts_sent.json"):         # alerts already announced
+            if path.exists():
+                path.unlink()
+
+
+# Evidence copies are named "<first 12 hex of their SHA-256>_<label>" (evidence.collect).
+_EVIDENCE_COPY = re.compile(r"^[0-9a-f]{12}_")
 
 
 def delete_session() -> dict:
@@ -169,28 +178,37 @@ def delete_session() -> dict:
     Never touches the analyst's original files or sample_logs/. The chain-of-custody
     log is kept (it is the audit trail) and records that the session was deleted.
     """
-    conn = database.connect()
-    database.clear_all(conn)
-    conn.close()
-    for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH, config.TIMING_PATH,
-                 config.REPORT_MD_PATH, config.REPORT_PDF_PATH, config.SOURCE_SETTINGS_PATH):
-        if path.exists():
-            path.unlink()
-
-    removed = []
-    for entry in evidence.load_manifest():
-        copy = evidence.evidence_path(entry)
-        if copy.exists():
-            os.chmod(copy, stat.S_IWRITE | stat.S_IREAD)   # copies are read-only by design
-            copy.unlink()
-            removed.append(entry["evidence_file"])
-    if config.MANIFEST_PATH.exists():
-        config.MANIFEST_PATH.unlink()
-    shutil.rmtree(config.UPLOADS_DIR, ignore_errors=True)   # copies of files dropped in the dashboard
-
     from src import live
-    live.reset()
-    evidence.log_custody("SESSION_DELETED", {"evidence_copies_removed": removed})
+    removed = []
+    # Same lock as the live worker (see reset_outputs): no live batch or segment seal can slip in
+    # between clearing the timeline and removing the evidence it came from.
+    with live.LOCK:
+        live.reset()
+        conn = database.connect()
+        database.clear_all(conn)
+        conn.close()
+        for path in (config.GAPS_PATH, config.AI_SUMMARY_PATH, config.TIMING_PATH,
+                     config.REPORT_MD_PATH, config.REPORT_PDF_PATH, config.SOURCE_SETTINGS_PATH):
+            if path.exists():
+                path.unlink()
+
+        for entry in evidence.load_manifest():
+            copy = evidence.evidence_path(entry)
+            if copy.exists():
+                os.chmod(copy, stat.S_IWRITE | stat.S_IREAD)   # copies are read-only by design
+                copy.unlink()
+                removed.append(entry["evidence_file"])
+        # Copies an older, racy delete left behind without a manifest entry.
+        if config.EVIDENCE_DIR.exists():
+            for copy in config.EVIDENCE_DIR.iterdir():
+                if copy.is_file() and _EVIDENCE_COPY.match(copy.name):
+                    os.chmod(copy, stat.S_IWRITE | stat.S_IREAD)
+                    copy.unlink()
+                    removed.append(copy.name)
+        if config.MANIFEST_PATH.exists():
+            config.MANIFEST_PATH.unlink()
+        shutil.rmtree(config.UPLOADS_DIR, ignore_errors=True)   # copies of files dropped in the dashboard
+        evidence.log_custody("SESSION_DELETED", {"evidence_copies_removed": removed})
     return {"evidence_removed": len(removed)}
 
 
